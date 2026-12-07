@@ -388,8 +388,10 @@ func (c *cgroupV2) CPUUsage() (uint64, error) {
 			return value * 1000, nil
 		}
 	}
-
-	return 0, nil
+	if err := sc.Err(); err != nil {
+		return 0, fmt.Errorf("reading cpu.stat: %w", err)
+	}
+	return 0, fmt.Errorf("%w: cpu.stat is missing usage_usec", ErrInvalidFormat)
 }
 
 // NumCPU returns the number of CPUs configured in 'cpuset/cpuset.cpus'.

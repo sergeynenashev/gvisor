@@ -3415,6 +3415,10 @@ func TestMultiContainerEvent(t *testing.T) {
 				if ws, err := execute(conf, containers[0], quick[0], quick[1:]...); err != nil || ws != 0 {
 					t.Fatalf("CPU-burning exec %d: status=%v, err=%v", round, ws, err)
 				}
+				var beforeEventCPU uint64
+				if hasGuestCPUFile {
+					beforeEventCPU = readGuestCPUUsage()
+				}
 				ret, err := containers[0].Event()
 				if err != nil {
 					t.Fatalf("Event after CPU-burning exec %d: %v", round, err)
@@ -3426,10 +3430,10 @@ func TestMultiContainerEvent(t *testing.T) {
 				}
 				if hasGuestCPUFile {
 					usage := readGuestCPUUsage()
-					if usage <= lastCgroupCPU || usage < guest {
-						t.Fatalf("guest cgroup CPU after exec %d = %d, before=%d, Event guest=%d", round, usage, lastCgroupCPU, guest)
+					if usage <= lastCgroupCPU || guest < beforeEventCPU || guest > usage {
+						t.Fatalf("guest cgroup CPU after exec %d = %d, previous=%d, Event guest=%d outside [%d, %d]", round, usage, lastCgroupCPU, guest, beforeEventCPU, usage)
 					}
-					t.Logf("exec %d: guest cgroup CPU %d -> %d, Event guest=%d", round, lastCgroupCPU, usage, guest)
+					t.Logf("exec %d: guest cgroup CPU %d -> %d, Event guest=%d in [%d, %d]", round, lastCgroupCPU, usage, guest, beforeEventCPU, usage)
 					lastCgroupCPU = usage
 				}
 				lastGuest, lastCPU = guest, cpu
