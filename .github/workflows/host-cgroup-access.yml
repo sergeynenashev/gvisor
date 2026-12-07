@@ -18,14 +18,14 @@
         {
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
-            "ref": "b9c8c47ccaccd6992d0d63b7915ae68caba46b59",
+            "ref": "533febcacd8ea2a4b86d875106def37ed7575333",
             "persist-credentials": false,
             "fetch-depth": 1
           }
         },
         {
           "name": "Verify exact candidate",
-          "run": "test \"$(git rev-parse HEAD)\" = \"b9c8c47ccaccd6992d0d63b7915ae68caba46b59\""
+          "run": "test \"$(git rev-parse HEAD)\" = \"533febcacd8ea2a4b86d875106def37ed7575333\""
         },
         {
           "name": "Event variants (readonly host cgroup)",
@@ -86,14 +86,14 @@
         {
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
-            "ref": "b9c8c47ccaccd6992d0d63b7915ae68caba46b59",
+            "ref": "533febcacd8ea2a4b86d875106def37ed7575333",
             "persist-credentials": false,
             "fetch-depth": 1
           }
         },
         {
           "name": "Verify exact candidate",
-          "run": "test \"$(git rev-parse HEAD)\" = \"b9c8c47ccaccd6992d0d63b7915ae68caba46b59\""
+          "run": "test \"$(git rev-parse HEAD)\" = \"533febcacd8ea2a4b86d875106def37ed7575333\""
         },
         {
           "name": "Event variants (writable host cgroup)",
