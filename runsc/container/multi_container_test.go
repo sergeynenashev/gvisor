@@ -16,6 +16,7 @@ package container
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -3228,9 +3229,6 @@ func TestMultiContainerEvent(t *testing.T) {
 	for _, name := range tests {
 		t.Run(name, func(t *testing.T) {
 			host := name == "enableCgroupsHost"
-			if host && os.Geteuid() != 0 {
-				t.Skip("requires root to configure a sandbox host cgroup")
-			}
 			conf := testutil.TestConfig(t)
 			if name == "enableCgroupsV2" || name == "enableCgroupsV2MixedMounts" {
 				conf.InSandboxCgroup = config.InSandboxCgroupV2
@@ -3258,6 +3256,22 @@ func TestMultiContainerEvent(t *testing.T) {
 				}
 				// Match a pod parent with the sandbox process in its child cgroup.
 				sandboxCgroup := "/event-" + ids[0]
+				hostCgroup, err := cgroup.NewFromPath(sandboxCgroup, false)
+				if err != nil {
+					t.Fatalf("creating sandbox host cgroup: %v", err)
+				}
+				// UID 0 in a user namespace does not grant host cgroup access.
+				if err := hostCgroup.Install(nil); err != nil {
+					if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+						t.Skipf("sandbox host cgroup is not writable: %v", err)
+					}
+					t.Fatalf("installing sandbox host cgroup: %v", err)
+				}
+				t.Cleanup(func() {
+					if err := hostCgroup.Uninstall(); err != nil {
+						t.Errorf("removing sandbox host cgroup: %v", err)
+					}
+				})
 				podSpecs[0].Annotations[cgroupParentAnnotation] = sandboxCgroup
 				podSpecs[0].Linux.CgroupsPath = path.Join(sandboxCgroup, "sandbox")
 			}
