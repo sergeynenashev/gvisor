@@ -1,0 +1,109 @@
+{
+  "name": "Event host cgroup access validation",
+  "on": {
+    "push": {
+      "branches": [
+        "ci/host-cgroup-access"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "readonly": {
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 40,
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "f5a7291234ff66e8c103783a13c54cc721ccddba",
+            "persist-credentials": false,
+            "fetch-depth": 1
+          }
+        },
+        {
+          "name": "Verify exact candidate",
+          "run": "test \"$(git rev-parse HEAD)\" = \"f5a7291234ff66e8c103783a13c54cc721ccddba\""
+        },
+        {
+          "name": "Event variants (readonly host cgroup)",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//runsc/container:container_test\" OPTIONS=\"--test_filter=TestMultiContainerEvent --test_arg=--test_platforms=systrap --test_sharding_strategy=disabled --test_arg=-test.v --test_timeout=300 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1\" 2>&1 | tee reports/integration.log"
+        },
+        {
+          "name": "Verify executed variants",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\npython3 - <<'CHECK'\nfrom pathlib import Path\nlog=Path('reports/integration.log').read_text()\nfor name in ['enableCgroups', 'enableCgroupsV2', 'enableCgroupsMixedMounts', 'enableCgroupsV2MixedMounts', 'disableCgroups']:\n assert f'--- PASS: TestMultiContainerEvent/{name} ' in log, name\nassert '--- SKIP: TestMultiContainerEvent/enableCgroupsHost ' in log\nassert 'sandbox host cgroup is not writable:' in log\nCHECK"
+        },
+        {
+          "name": "CPU accounting unit tests",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//pkg/sentry/kernel:kernel_test\" OPTIONS=\"--test_filter=TestContainerCPU --test_timeout=300 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1\" 2>&1 | tee reports/cpu-unit.log"
+        },
+        {
+          "name": "Kernel lock analysis",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//pkg/sentry/kernel:kernel_nogo\" OPTIONS=\"--test_timeout=300 --test_output=errors --jobs=2 --local_test_jobs=1\" 2>&1 | tee reports/kernel-nogo.log"
+        },
+        {
+          "name": "Source lint",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nmake lint 2>&1 | tee reports/source-lint.log\ngit diff --exit-code"
+        },
+        {
+          "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+          "if": "always()",
+          "with": {
+            "name": "host-cgroup-readonly",
+            "path": "reports/",
+            "if-no-files-found": "error"
+          }
+        }
+      ]
+    },
+    "writable": {
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 40,
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "f5a7291234ff66e8c103783a13c54cc721ccddba",
+            "persist-credentials": false,
+            "fetch-depth": 1
+          }
+        },
+        {
+          "name": "Verify exact candidate",
+          "run": "test \"$(git rev-parse HEAD)\" = \"f5a7291234ff66e8c103783a13c54cc721ccddba\""
+        },
+        {
+          "name": "Event variants (writable host cgroup)",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//runsc/container:container_test\" OPTIONS=\"--test_filter=TestMultiContainerEvent --test_arg=--test_platforms=systrap --test_sharding_strategy=disabled --test_arg=-test.v --test_timeout=300 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1 --sandbox_writable_path=/sys/fs/cgroup\" 2>&1 | tee reports/integration.log"
+        },
+        {
+          "name": "Verify executed variants",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\npython3 - <<'CHECK'\nfrom pathlib import Path\nlog=Path('reports/integration.log').read_text()\nfor name in ['enableCgroups', 'enableCgroupsV2', 'enableCgroupsMixedMounts', 'enableCgroupsV2MixedMounts', 'disableCgroups']:\n assert f'--- PASS: TestMultiContainerEvent/{name} ' in log, name\nassert '--- PASS: TestMultiContainerEvent/enableCgroupsHost ' in log\nassert 'host-backed Event: sandbox cgroup=' in log and '/event-' in log\nassert '--- SKIP: TestMultiContainerEvent/enableCgroupsHost ' not in log\nCHECK"
+        },
+        {
+          "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+          "if": "always()",
+          "with": {
+            "name": "host-cgroup-writable",
+            "path": "reports/",
+            "if-no-files-found": "error"
+          }
+        }
+      ]
+    }
+  }
+}
