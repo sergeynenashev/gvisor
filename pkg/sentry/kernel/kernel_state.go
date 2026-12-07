@@ -22,6 +22,8 @@ import (
 
 // afterLoad is invoked by stateify.
 func (k *Kernel) afterLoad(_ context.Context) {
+	k.containerCPUMu.Lock()
+	defer k.containerCPUMu.Unlock()
 	// A restored sandbox starts a new host observation epoch. Preserve
 	// allocations, but establish a new host baseline on its first event.
 	k.containerCPU.hostSeen = false

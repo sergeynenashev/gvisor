@@ -3376,6 +3376,23 @@ func TestMultiContainerEvent(t *testing.T) {
 			lastGuest := before.ContainerUsage[containers[0].ID]
 			lastCPU := before.Event.Data.CPU.Usage.Total
 			initialCPU := lastCPU
+			readCPUAcct := func() uint64 {
+				t.Helper()
+				file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[0].ID, Name: "cpuacct.usage"}
+				raw, err := containers[0].Sandbox.CgroupsReadControlFile(file)
+				if err != nil {
+					t.Fatalf("reading guest cpuacct: %v", err)
+				}
+				usage, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+				if err != nil {
+					t.Fatalf("parsing guest cpuacct %q: %v", raw, err)
+				}
+				return usage
+			}
+			var lastCPUAcct uint64
+			if name == "enableCgroups" || host {
+				lastCPUAcct = readCPUAcct()
+			}
 			for round := 0; round < 2; round++ {
 				if ws, err := execute(conf, containers[0], quick[0], quick[1:]...); err != nil || ws != 0 {
 					t.Fatalf("CPU-burning exec %d: status=%v, err=%v", round, ws, err)
@@ -3390,15 +3407,11 @@ func TestMultiContainerEvent(t *testing.T) {
 					t.Fatalf("exec %d lost CPU: guest %d -> %d, exposed %d -> %d", round, lastGuest, guest, lastCPU, cpu)
 				}
 				if name == "enableCgroups" || host {
-					file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[0].ID, Name: "cpuacct.usage"}
-					raw, err := containers[0].Sandbox.CgroupsReadControlFile(file)
-					if err != nil {
-						t.Fatalf("reading guest cpuacct after exec %d: %v", round, err)
+					usage := readCPUAcct()
+					if usage <= lastCPUAcct || usage < guest {
+						t.Fatalf("guest cpuacct after exec %d = %d, before=%d, Event guest=%d", round, usage, lastCPUAcct, guest)
 					}
-					usage, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
-					if err != nil || usage < guest {
-						t.Fatalf("guest cpuacct after exec %d = %q, Event guest=%d, parse err=%v", round, raw, guest, err)
-					}
+					lastCPUAcct = usage
 				}
 				lastGuest, lastCPU = guest, cpu
 			}

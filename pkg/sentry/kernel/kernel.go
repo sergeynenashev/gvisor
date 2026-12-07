@@ -303,10 +303,13 @@ type Kernel struct {
 	// +checkatomic
 	userSysCPUClock atomicbitops.Int64
 
+	containerCPUMu sync.Mutex `state:"nosave"`
+
 	// containerCPU keeps lifetime task charges and host allocations across
 	// short-lived runsc clients and checkpoints.
-	containerCPUMu sync.Mutex `state:"nosave"`
-	containerCPU   containerCPUAccounting
+	//
+	// +checklocks:containerCPUMu
+	containerCPU containerCPUAccounting
 
 	// uniqueID is used to generate unique identifiers.
 	//
