@@ -84,7 +84,6 @@ func TestEventFullReleasesSaveMuWhileWaitingForCPU(t *testing.T) {
 	}
 	defer cleanup()
 	defer l.Destroy()
-	defer l.ctrl.srv.Stop(time.Second)
 
 	const cid = "foo"
 	cm := &containerManager{l: l}
@@ -179,7 +178,6 @@ func TestEventCPURejectsRetiredContainer(t *testing.T) {
 	}
 	defer cleanup()
 	defer l.Destroy()
-	defer l.ctrl.srv.Stop(time.Second)
 	const cid = "foo"
 	if _, err := l.pidsCount(cid); err != nil {
 		t.Fatalf("initial Event existence check: %v", err)
