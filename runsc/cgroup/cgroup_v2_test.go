@@ -43,6 +43,7 @@ func TestCPUUsageV2(t *testing.T) {
 		{name: "missing", stat: "user_usec 3\nsystem_usec 4\n", wantErr: true},
 		{name: "empty", wantErr: true},
 		{name: "invalid", stat: "usage_usec invalid\n", wantErr: true},
+		{name: "negative", stat: "usage_usec -1\n", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cg := &cgroupV2{Mountpoint: t.TempDir()}
