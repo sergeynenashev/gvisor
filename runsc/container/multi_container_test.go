@@ -3376,22 +3376,40 @@ func TestMultiContainerEvent(t *testing.T) {
 			lastGuest := before.ContainerUsage[containers[0].ID]
 			lastCPU := before.Event.Data.CPU.Usage.Total
 			initialCPU := lastCPU
-			readCPUAcct := func() uint64 {
+			readGuestCPUUsage := func() uint64 {
 				t.Helper()
 				file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[0].ID, Name: "cpuacct.usage"}
+				if conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+					file.Controller = "cpu"
+					file.Name = "cpu.stat"
+				}
 				raw, err := containers[0].Sandbox.CgroupsReadControlFile(file)
 				if err != nil {
-					t.Fatalf("reading guest cpuacct: %v", err)
+					t.Fatalf("reading guest %s: %v", file.Name, err)
 				}
-				usage, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+				value := strings.TrimSpace(raw)
+				scale := uint64(1)
+				if conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+					value = ""
+					scale = 1000 // cpu.stat reports microseconds; Event reports nanoseconds.
+					for _, line := range strings.Split(raw, "\n") {
+						if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "usage_usec" {
+							value = fields[1]
+							break
+						}
+					}
+				}
+				usage, err := strconv.ParseUint(value, 10, 64)
 				if err != nil {
-					t.Fatalf("parsing guest cpuacct %q: %v", raw, err)
+					t.Fatalf("parsing guest %s %q: %v", file.Name, raw, err)
 				}
-				return usage
+				return usage * scale
 			}
-			var lastCPUAcct uint64
-			if name == "enableCgroups" || host {
-				lastCPUAcct = readCPUAcct()
+			// Mixed-mount pause containers intentionally have no cgroup file.
+			hasGuestCPUFile := name == "enableCgroups" || name == "enableCgroupsV2" || host
+			var lastCgroupCPU uint64
+			if hasGuestCPUFile {
+				lastCgroupCPU = readGuestCPUUsage()
 			}
 			for round := 0; round < 2; round++ {
 				if ws, err := execute(conf, containers[0], quick[0], quick[1:]...); err != nil || ws != 0 {
@@ -3406,12 +3424,13 @@ func TestMultiContainerEvent(t *testing.T) {
 				if guest <= lastGuest || cpu < lastCPU {
 					t.Fatalf("exec %d lost CPU: guest %d -> %d, exposed %d -> %d", round, lastGuest, guest, lastCPU, cpu)
 				}
-				if name == "enableCgroups" || host {
-					usage := readCPUAcct()
-					if usage <= lastCPUAcct || usage < guest {
-						t.Fatalf("guest cpuacct after exec %d = %d, before=%d, Event guest=%d", round, usage, lastCPUAcct, guest)
+				if hasGuestCPUFile {
+					usage := readGuestCPUUsage()
+					if usage <= lastCgroupCPU || usage < guest {
+						t.Fatalf("guest cgroup CPU after exec %d = %d, before=%d, Event guest=%d", round, usage, lastCgroupCPU, guest)
 					}
-					lastCPUAcct = usage
+					t.Logf("exec %d: guest cgroup CPU %d -> %d, Event guest=%d", round, lastCgroupCPU, usage, guest)
+					lastCgroupCPU = usage
 				}
 				lastGuest, lastCPU = guest, cpu
 			}

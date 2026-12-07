@@ -1,5 +1,5 @@
 {
-  "name": "Source lint for Event candidate",
+  "name": "Event full snapshot and CPU control validation",
   "on": {
     "push": {
       "branches": [
@@ -11,21 +11,56 @@
     "contents": "read"
   },
   "jobs": {
-    "source-lint": {
+    "readonly": {
       "runs-on": "ubuntu-latest",
       "timeout-minutes": 40,
       "steps": [
         {
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
-            "ref": "f5a7291234ff66e8c103783a13c54cc721ccddba",
+            "ref": "b9c8c47ccaccd6992d0d63b7915ae68caba46b59",
             "persist-credentials": false,
             "fetch-depth": 1
           }
         },
         {
           "name": "Verify exact candidate",
-          "run": "test \"$(git rev-parse HEAD)\" = \"f5a7291234ff66e8c103783a13c54cc721ccddba\""
+          "run": "test \"$(git rev-parse HEAD)\" = \"b9c8c47ccaccd6992d0d63b7915ae68caba46b59\""
+        },
+        {
+          "name": "Event variants (readonly host cgroup)",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//runsc/container:container_test\" OPTIONS=\"--test_filter=TestMultiContainerEvent --test_arg=--test_platforms=systrap --test_sharding_strategy=disabled --test_arg=-test.v --test_timeout=300 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1\" 2>&1 | tee reports/integration.log"
+        },
+        {
+          "name": "Verify executed variants",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\npython3 - <<'CHECK'\nfrom pathlib import Path\nlog=Path('reports/integration.log').read_text()\nfor name in ['enableCgroups', 'enableCgroupsV2', 'enableCgroupsMixedMounts', 'enableCgroupsV2MixedMounts', 'disableCgroups']:\n assert f'--- PASS: TestMultiContainerEvent/{name} ' in log, name\nassert '--- SKIP: TestMultiContainerEvent/enableCgroupsHost ' in log\nassert 'sandbox host cgroup is not writable:' in log\nCHECK"
+        },
+        {
+          "name": "CPU accounting unit tests",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//pkg/sentry/kernel:kernel_test\" OPTIONS=\"--test_filter=TestContainerCPU --test_arg=-test.v --test_timeout=300 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1\" 2>&1 | tee reports/cpu-unit.log"
+        },
+        {
+          "name": "Event lifecycle unit tests",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//runsc/boot:boot_test\" OPTIONS=\"--test_filter=TestEvent --test_arg=-test.v --test_timeout=120 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1\" 2>&1 | tee reports/event-unit.log\npython3 - <<'CHECK'\nfrom pathlib import Path\nlog=Path(\"reports/event-unit.log\").read_text()\nassert \"--- PASS: TestEventFullReleasesSaveMuWhileWaitingForCPU \" in log\nassert \"full Event reached the memory snapshot mutex\" in log\nassert \"full Event reached the CPU snapshot lifecycle wait\" in log\nCHECK"
+        },
+        {
+          "name": "Kernel and Event lock analysis",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//pkg/sentry/kernel:kernel_nogo //runsc/boot:boot_test_nogo\" OPTIONS=\"--test_timeout=300 --test_output=errors --jobs=2 --local_test_jobs=1\" 2>&1 | tee reports/kernel-nogo.log"
+        },
+        {
+          "name": "Verify full Event regression detection",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\npython3 - <<'MUTATION'\nfrom pathlib import Path\nimport subprocess\nsource=Path(\"runsc/boot/events.go\")\noriginal=source.read_text()\nbefore=\"\\t\\tcm.l.saveMu.Unlock()\\n\\t\\t// Destroy may wait for task exit under mu; leave saveMu available.\\n\\t\\tcm.l.mu.Lock()\\n\"\nafter=\"\\t\\t// Destroy may wait for task exit under mu; leave saveMu available.\\n\\t\\tcm.l.mu.Lock()\\n\\t\\tcm.l.saveMu.Unlock()\\n\"\nassert original.count(before)==1\nPath(\"reports\").mkdir(exist_ok=True)\ntry:\n    source.write_text(original.replace(before,after))\n    with Path(\"reports/event-mutant.log\").open(\"w\") as log:\n        result=subprocess.run([\"sudo\",\"make\",\"test\",\"TARGETS=//runsc/boot:boot_test\",\"OPTIONS=--test_filter=TestEventFullReleasesSaveMuWhileWaitingForCPU --test_arg=-test.v --test_timeout=120 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1\"],stdout=log,stderr=subprocess.STDOUT)\nfinally:\n    source.write_text(original)\ntext=Path(\"reports/event-mutant.log\").read_text()\nassert result.returncode!=0, \"full Event test accepted held saveMu mutation\"\nassert \"--- FAIL: TestEventFullReleasesSaveMuWhileWaitingForCPU \" in text, text[-12000:]\nassert \"full Event held saveMu while waiting for the CPU snapshot lifecycle lock\" in text, text[-12000:]\nprint(\"Full Event test rejected the held-saveMu mutation at its intended assertion\")\nfor line in text.splitlines():\n    if \"full Event\" in line or \"--- FAIL:\" in line:\n        print(line)\nMUTATION\ngit diff --exit-code"
         },
         {
           "name": "Source lint",
@@ -37,7 +72,45 @@
           "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
           "if": "always()",
           "with": {
-            "name": "host-cgroup-source-lint",
+            "name": "host-cgroup-readonly-extended",
+            "path": "reports/",
+            "if-no-files-found": "error"
+          }
+        }
+      ]
+    },
+    "writable": {
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 40,
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "b9c8c47ccaccd6992d0d63b7915ae68caba46b59",
+            "persist-credentials": false,
+            "fetch-depth": 1
+          }
+        },
+        {
+          "name": "Verify exact candidate",
+          "run": "test \"$(git rev-parse HEAD)\" = \"b9c8c47ccaccd6992d0d63b7915ae68caba46b59\""
+        },
+        {
+          "name": "Event variants (writable host cgroup)",
+          "shell": "bash",
+          "run": "set -euo pipefail\nmkdir -p reports\nsudo make test TARGETS=\"//runsc/container:container_test\" OPTIONS=\"--test_filter=TestMultiContainerEvent --test_arg=--test_platforms=systrap --test_sharding_strategy=disabled --test_arg=-test.v --test_timeout=300 --test_output=streamed --nocache_test_results --jobs=2 --local_test_jobs=1 --sandbox_writable_path=/sys/fs/cgroup\" 2>&1 | tee reports/integration.log"
+        },
+        {
+          "name": "Verify executed variants",
+          "if": "always()",
+          "shell": "bash",
+          "run": "set -euo pipefail\npython3 - <<'CHECK'\nfrom pathlib import Path\nlog=Path('reports/integration.log').read_text()\nfor name in ['enableCgroups', 'enableCgroupsV2', 'enableCgroupsMixedMounts', 'enableCgroupsV2MixedMounts', 'disableCgroups']:\n assert f'--- PASS: TestMultiContainerEvent/{name} ' in log, name\nassert '--- PASS: TestMultiContainerEvent/enableCgroupsHost ' in log\nassert 'host-backed Event: sandbox cgroup=' in log and '/event-' in log\nassert '--- SKIP: TestMultiContainerEvent/enableCgroupsHost ' not in log\nCHECK"
+        },
+        {
+          "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+          "if": "always()",
+          "with": {
+            "name": "host-cgroup-writable-extended",
             "path": "reports/",
             "if-no-files-found": "error"
           }

@@ -16,9 +16,11 @@ package boot
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 )
 
@@ -72,6 +74,101 @@ func TestEventReleasesSaveMuWhileWaitingForContainer(t *testing.T) {
 			}
 			<-checkpointDone
 		})
+	}
+}
+
+func TestEventFullReleasesSaveMuWhileWaitingForCPU(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("creating loader: %v", err)
+	}
+	defer cleanup()
+	defer l.Destroy()
+	defer l.ctrl.srv.Stop(time.Second)
+
+	const cid = "foo"
+	cm := &containerManager{l: l}
+	eventDone := make(chan error, 1)
+	saveLocked, lifecycleLocked, eventFinished := true, false, false
+	l.saveMu.Lock()
+	go func() {
+		var out sentryapi.EventOut
+		eventDone <- cm.Event(&sentryapi.EventArgs{CID: cid}, &out)
+	}()
+	defer func() {
+		if saveLocked {
+			l.saveMu.Unlock()
+		}
+		if lifecycleLocked {
+			l.mu.Unlock()
+		}
+		if !eventFinished {
+			select {
+			case <-eventDone:
+			case <-time.After(5 * time.Second):
+				t.Error("Event did not finish during cleanup")
+			}
+		}
+	}()
+
+	waitForEventMutex := func(cpuSnapshot bool) {
+		t.Helper()
+		timeout := time.NewTimer(5 * time.Second)
+		defer timeout.Stop()
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			stacks := string(log.Stacks(true))
+			for _, stack := range strings.Split(stacks, "\n\n") {
+				header := strings.SplitN(stack, "\n", 2)[0]
+				if !strings.Contains(header, "Mutex.Lock") && !strings.Contains(header, "semacquire") {
+					continue
+				}
+				if strings.Contains(stack, "(*containerManager).Event(") &&
+					strings.Contains(stack, "(*containerManager).cpuStats(") == cpuSnapshot &&
+					!strings.Contains(stack, "(*Loader).pidsCount(") &&
+					!strings.Contains(stack, "(*Loader).containerCount(") {
+					return
+				}
+			}
+			select {
+			case err := <-eventDone:
+				eventFinished = true
+				t.Fatalf("Event finished before mutex wait (CPU snapshot=%t): %v", cpuSnapshot, err)
+			case <-tick.C:
+			case <-timeout.C:
+				t.Fatalf("Event did not reach mutex wait (CPU snapshot=%t):\n%s", cpuSnapshot, stacks)
+			}
+		}
+	}
+
+	// The memory snapshot is after all initial lifecycle checks. Trap Event
+	// there before taking mu, so the next lifecycle wait must be in cpuStats.
+	waitForEventMutex(false)
+	t.Log("full Event reached the memory snapshot mutex")
+	l.mu.Lock()
+	lifecycleLocked = true
+	l.saveMu.Unlock()
+	saveLocked = false
+	waitForEventMutex(true)
+	t.Log("full Event reached the CPU snapshot lifecycle wait")
+	if l.saveMu.TryLock() {
+		l.saveMu.Unlock()
+	} else {
+		t.Error("full Event held saveMu while waiting for the CPU snapshot lifecycle lock")
+	}
+	l.k.RetireContainerCPU(cid)
+	delete(l.processes, execID{cid: cid})
+	l.mu.Unlock()
+	lifecycleLocked = false
+	select {
+	case err := <-eventDone:
+		eventFinished = true
+		if err == nil || err.Error() != `container "foo" not found` {
+			t.Errorf("Event after retirement returned %v, want container not found", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Event did not finish after releasing the container lock")
 	}
 }
 
