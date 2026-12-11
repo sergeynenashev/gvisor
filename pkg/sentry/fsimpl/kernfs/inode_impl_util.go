@@ -447,9 +447,12 @@ type OrderedChildren struct {
 	// methods that would modify the children return EPERM. Immutable.
 	writable bool
 
-	mu    sync.RWMutex `state:"nosave"`
+	mu sync.RWMutex `state:"nosave"`
+
+	// +checklocks:mu
 	order slotList
-	set   map[string]*slot
+	// +checklocks:mu
+	set map[string]*slot
 }
 
 // orderedChildren implements inodeWithOrderedChildren.orderedChildren.
@@ -565,15 +568,24 @@ func (o *OrderedChildren) Insert(name string, child Inode) error {
 // the caller to atomically check and insert a child without having to
 // clean up the child on failure.
 func (o *OrderedChildren) Inserter(name string, makeChild func() Inode) (Inode, error) {
+	return o.InserterWithError(name, func() (Inode, error) {
+		return makeChild(), nil
+	})
+}
+
+// InserterWithError keeps allocation failure from publishing a partial child.
+// makeChild must release any resources it acquired before returning an error.
+func (o *OrderedChildren) InserterWithError(name string, makeChild func() (Inode, error)) (Inode, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if _, ok := o.set[name]; ok {
 		return nil, linuxerr.EEXIST
 	}
 
-	// Note: We must not fail after we call makeChild().
-
-	child := makeChild()
+	child, err := makeChild()
+	if err != nil {
+		return nil, err
+	}
 	s := &slot{
 		name:   name,
 		inode:  child,
@@ -611,7 +623,7 @@ func (o *OrderedChildren) insert(name string, child Inode, static bool) error {
 	return nil
 }
 
-// Precondition: caller must hold o.mu for writing.
+// +checklocks:o.mu
 func (o *OrderedChildren) removeLocked(name string) {
 	if s, ok := o.set[name]; ok {
 		if s.static {
@@ -640,7 +652,7 @@ func (o *OrderedChildren) RemoveStatic(ctx context.Context, name string) error {
 	return nil
 }
 
-// Precondition: caller must hold o.mu for reading or writing.
+// +checklocksread:o.mu
 func (o *OrderedChildren) checkExistingLocked(name string, child Inode) error {
 	s, ok := o.set[name]
 	if !ok {
@@ -702,11 +714,17 @@ func (o *OrderedChildren) Rename(ctx context.Context, oldname, newname string, c
 	// calls to Rename in accordance with the interface declaration.
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if dst != o {
-		dst.mu.Lock()
-		defer dst.mu.Unlock()
+	if dst == o {
+		return o.renameLocked(oldname, newname, child, o)
 	}
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	return o.renameLocked(oldname, newname, child, dst)
+}
 
+// +checklocks:o.mu
+// +checklocks:dst.mu
+func (o *OrderedChildren) renameLocked(oldname, newname string, child Inode, dst *OrderedChildren) error {
 	// Ensure target inode exists in src.
 	if err := o.checkExistingLocked(oldname, child); err != nil {
 		return err
@@ -738,7 +756,7 @@ func (o *OrderedChildren) Rename(ctx context.Context, oldname, newname string, c
 // iterator is valid until the caller releases o.mu. Returns nil if the
 // requested index falls out of bounds.
 //
-// Preconditon: Caller must hold o.mu for reading.
+// +checklocksread:o.mu
 func (o *OrderedChildren) nthLocked(i int64) *slot {
 	for it := o.order.Front(); it != nil && i >= 0; it = it.Next() {
 		if i == 0 {
@@ -860,12 +878,18 @@ func (*InodeNoStatFS) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, er
 //
 // +stateify savable
 type InodeWatches struct {
-	watches vfs.Watches
+	watches  vfs.Watches
+	landlock vfs.LandlockFileSlot
 }
 
 // Watches implements Inode.Watches.
 func (i *InodeWatches) Watches() *vfs.Watches {
 	return &i.watches
+}
+
+// LandlockSlot implements Inode.LandlockSlot.
+func (i *InodeWatches) LandlockSlot() vfs.LandlockSlot {
+	return &i.landlock
 }
 
 // InodeAnonymous partially implements Inode.

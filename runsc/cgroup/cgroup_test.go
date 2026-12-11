@@ -17,6 +17,7 @@ package cgroup
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,8 +65,8 @@ var dindMountinfo = `
 func TestUninstallEnoent(t *testing.T) {
 	// Keep the missing cgroup paths under a test directory, not the host mount.
 	oldRoot := cgroupRoot()
-	cgroupRootInternal = t.TempDir()
-	t.Cleanup(func() { cgroupRootInternal = oldRoot })
+	cgroupRootInternal.path = t.TempDir()
+	t.Cleanup(func() { cgroupRootInternal.path = oldRoot })
 
 	c := cgroupV1{
 		// Use a non-existent name.
@@ -782,10 +783,10 @@ func TestLoadPaths(t *testing.T) {
 			err:       "invalid cgroups file",
 		},
 		{
-			name:      "too-many-fields",
-			cgroups:   "0:ctr:/path:extra\n",
+			name:      "colons-in-path",
+			cgroups:   "0:cpu:/path:extra\n",
 			mountinfo: debianMountinfo,
-			err:       "invalid cgroups file",
+			want:      map[string]string{"cpu": "/path:extra"},
 		},
 		{
 			name: "multiple-malformed",
@@ -944,6 +945,10 @@ func TestOptional(t *testing.T) {
 		{
 			name:  "blkio",
 			ctrlr: &blockIO{},
+			extraValid: []*specs.LinuxResources{
+				{BlockIO: &specs.LinuxBlockIO{}},                     // Docker 29
+				{BlockIO: &specs.LinuxBlockIO{Weight: uint16Ptr(0)}}, // Docker <= 24
+			},
 			invalid: []struct {
 				name string
 				spec *specs.LinuxResources
@@ -1113,70 +1118,74 @@ func TestParseCgroupRoot(t *testing.T) {
 	testCases := []struct {
 		name      string
 		mountinfo string
-		want      string
+		want      cgroupRootInfo
 	}{
 		{
 			name:      "debian-v1",
 			mountinfo: debianMountinfo,
-			want:      "/sys/fs/cgroup",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
 		},
 		{
 			name:      "dind-v1",
 			mountinfo: dindMountinfo,
-			want:      "/sys/fs/cgroup",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
 		},
 		{
 			name:      "cgroup2-v2",
-			mountinfo: "1 2 0:3 / /sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw,seclabel,nsdelegate",
-			want:      "/sys/fs/cgroup",
+			mountinfo: "1 2 0:3 / /sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw,seclabel,nsdelegate,memory_recursiveprot",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup", nsdelegate: true},
+		},
+		{
+			name:      "cgroup2-v2-no-nsdelegate",
+			mountinfo: "1 2 0:3 / /sys/fs/cgroup rw,nsdelegate shared:4 - cgroup2 cgroup2 rw,memory_recursiveprot",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
 		},
 		{
 			name:      "some-v1-controller-dir",
 			mountinfo: "4 5 0:6 / /dev/cgroup/memory rw shared:9 - cgroup cgroup rw,memory",
-			want:      "/dev/cgroup",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
 		},
 		{
 			name:      "some-v1-root-dir",
 			mountinfo: "77 88 0:99 / /dev/cgroup rw shared:9 - cgroup cgroup rw,memory",
-			want:      "/dev/cgroup",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
 		},
 		{
 			name:      "v1-job",
 			mountinfo: "15 1 0:0 / /dev/cgroup/job rw shared:9 - cgroup cgroup rw,job",
-			want:      "/dev/cgroup",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
 		},
 		{
 			name:      "v1-named-job",
 			mountinfo: "15 1 0:0 / /dev/cgroup/job rw shared:9 - cgroup cgroup rw,name=job",
-			want:      "/dev/cgroup",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
 		},
 		{
 			name:      "v1-io",
 			mountinfo: "7971 7962 0:39 / /dev/cgroup/io rw master:1563 - cgroup cgroup rw,io,favordynmods",
-			want:      "/dev/cgroup",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
 		},
 		{
 			name:      "v1-named-borglet",
 			mountinfo: "7972 7962 0:40 / /dev/cgroup/borglet rw master:1564 - cgroup cgroup rw,favordynmods,name=borglet",
-			want:      "/dev/cgroup",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
 		},
 		{
 			name:      "v1-net",
 			mountinfo: "7974 7962 0:42 / /dev/cgroup/net rw master:1566 - cgroup cgroup rw,net,favordynmods",
-			want:      "/dev/cgroup",
+			want:      cgroupRootInfo{path: "/dev/cgroup"},
 		},
 		{
 			name:      "empty",
 			mountinfo: "",
-			want:      "/sys/fs/cgroup",
+			want:      cgroupRootInfo{path: "/sys/fs/cgroup"},
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseCgroupRoot(strings.NewReader(tc.mountinfo))
-			if got != tc.want {
-				t.Errorf("parseCgroupRoot() = %q, want %q", got, tc.want)
+			if got := parseCgroupRoot(strings.NewReader(tc.mountinfo)); got != tc.want {
+				t.Errorf("parseCgroupRoot() = %+v, want %+v", got, tc.want)
 			}
 		})
 	}
@@ -1186,9 +1195,9 @@ func TestCreateController(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	cgroupRoot()
-	oldCgroupRoot := cgroupRootInternal
-	cgroupRootInternal = tmpDir
-	defer func() { cgroupRootInternal = oldCgroupRoot }()
+	oldCgroupRoot := cgroupRootInternal.path
+	cgroupRootInternal.path = tmpDir
+	defer func() { cgroupRootInternal.path = oldCgroupRoot }()
 
 	c := &cgroupV1{Name: "test-cgroup"}
 
@@ -1244,9 +1253,9 @@ func TestInstallMissingNetController(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	cgroupRoot()
-	oldCgroupRoot := cgroupRootInternal
-	cgroupRootInternal = tmpDir
-	defer func() { cgroupRootInternal = oldCgroupRoot }()
+	oldCgroupRoot := cgroupRootInternal.path
+	cgroupRootInternal.path = tmpDir
+	defer func() { cgroupRootInternal.path = oldCgroupRoot }()
 
 	// Provide the mandatory "memory" controller root directory.
 	if err := os.Mkdir(filepath.Join(tmpDir, "memory"), 0755); err != nil {
@@ -1269,5 +1278,69 @@ func TestInstallMissingNetController(t *testing.T) {
 	}
 	if !c.Own["memory"] {
 		t.Errorf("c.Own[\"memory\"] = false, want true")
+	}
+}
+
+func TestOptionalCPUAccountingModeIsLatchedAtInstall(t *testing.T) {
+	for _, available := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cpuacct=%t", available), func(t *testing.T) {
+			tmp := t.TempDir()
+			cgroupRoot()
+			oldRoot := cgroupRootInternal.path
+			cgroupRootInternal.path = tmp
+			defer func() { cgroupRootInternal.path = oldRoot }()
+			if err := os.Mkdir(filepath.Join(tmp, "memory"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if available {
+				if err := os.Mkdir(filepath.Join(tmp, "cpuacct"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cg := &cgroupV1{Name: "test", Own: make(map[string]bool)}
+			if err := cg.Install(nil); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { os.Remove(filepath.Join(cg.MakePath("memory"), "cgroup.procs")); cg.Uninstall() }()
+			if CPUAccountingAvailable(cg) != available {
+				t.Fatalf("Install classified CPU capability as %t", CPUAccountingAvailable(cg))
+			}
+			encoded, err := json.Marshal(&CgroupJSON{Cgroup: cg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var restored CgroupJSON
+			if err := json.Unmarshal(encoded, &restored); err != nil {
+				t.Fatal(err)
+			}
+			decoded, ok := restored.Cgroup.(*cgroupV1)
+			if !ok || decoded.Name != cg.Name {
+				t.Fatalf("wrong restored source: %#v", restored.Cgroup)
+			}
+			if CPUAccountingAvailable(restored.Cgroup) != available {
+				t.Fatal("JSON lost CPU source mode")
+			}
+			// Simulate controller disappearance after setup. A generic Join must
+			// leave the configured source as a failed read, not enable fallback.
+			if available {
+				if err := os.RemoveAll(filepath.Join(tmp, "cpuacct")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(cg.MakePath("memory"), "cgroup.procs"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			undo, err := cg.Join()
+			if err != nil {
+				t.Fatal(err)
+			}
+			undo()
+			if CPUAccountingAvailable(cg) != available {
+				t.Fatal("Join changed the established source mode")
+			}
+			if _, err := cg.CPUUsage(); err == nil {
+				t.Fatal("disappeared CPU controller unexpectedly readable")
+			}
+		})
 	}
 }

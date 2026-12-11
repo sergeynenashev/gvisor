@@ -255,6 +255,7 @@ go_library(
         "cgroup_mounts_mutex.go",
         "cgroup_mutex.go",
         "cgroup_v2_mutex.go",
+        "container_cpu.go",
         "context.go",
         "fd_table.go",
         "fd_table_mutex.go",
@@ -435,6 +436,7 @@ go_test(
     name = "kernel_test",
     size = "small",
     srcs = [
+        "container_cpu_test.go",
         "fd_table_test.go",
         "kcov_test.go",
         "kernel_idle_test.go",
@@ -451,6 +453,7 @@ go_test(
     deps = [
         "//pkg/abi",
         "//pkg/abi/linux",
+        "//pkg/abi/sentry",
         "//pkg/bpf",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -459,6 +462,7 @@ go_test(
         "//pkg/sentry/arch",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/kernel/sched",
         "//pkg/sentry/ktime",

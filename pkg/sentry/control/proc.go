@@ -15,13 +15,16 @@
 package control
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
@@ -45,7 +48,7 @@ type Proc struct {
 type ExecArgs struct {
 	controlapi.ExecArgs
 
-	// MountNamespace is the mount namespace to execute the new process in.
+	// MountNamespace is the mount namespace for an internal asynchronous exec.
 	// A reference on MountNamespace must be held for the lifetime of the
 	// ExecArgs. If MountNamespace is nil, it will default to the init
 	// process's MountNamespace.
@@ -70,14 +73,21 @@ type ExecArgs struct {
 	// Limits is the limit set for the process being executed.
 	Limits *limits.LimitSet
 
-	// SeccompProgram is an optional seccomp BPF program to install on the
-	// new process.
-	SeccompProgram *bpf.Program
+	// SeccompFilter is an optional seccomp filter to install on the new
+	// process.
+	SeccompFilter *kernel.SyscallFilter
 }
 
 // Exec runs a new task.
 func (proc *Proc) Exec(args *ExecArgs, waitStatus *uint32) error {
-	newTG, _, _, err := proc.execAsync(args)
+	if args.MountNamespace != nil || args.PIDNamespace != nil || args.CgroupNamespace != nil || args.InitialCgroupV2 != nil {
+		return fmt.Errorf("namespace exec requires a pinned container instance")
+	}
+	owner, err := proc.Kernel.ContainerCPUOwner(args.ContainerID)
+	if err != nil {
+		return err
+	}
+	newTG, _, _, err := proc.execAsync(args, owner)
 	if err != nil {
 		return err
 	}
@@ -90,14 +100,22 @@ func (proc *Proc) Exec(args *ExecArgs, waitStatus *uint32) error {
 
 // ExecAsync runs a new task, but doesn't wait for it to finish. It is defined
 // as a function rather than a method to avoid exposing execAsync as an RPC.
-func ExecAsync(proc *Proc, args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID, *host.TTYFileDescription, error) {
-	return proc.execAsync(args)
+// The owner must match the instance whose namespaces were pinned in args;
+// resolving a CID here could select a replacement after helper setup waited.
+func ExecAsync(proc *Proc, args *ExecArgs, owner *kernel.ContainerCPUOwner) (*kernel.ThreadGroup, kernel.ThreadID, *host.TTYFileDescription, error) {
+	if owner == nil {
+		return nil, 0, nil, fmt.Errorf("async exec requires a pinned container instance")
+	}
+	return proc.execAsync(args, owner)
 }
 
 // execAsync runs a new task, but doesn't wait for it to finish. It returns the
 // newly created thread group and its PID. If the stdio FDs are TTYs, then a
 // TTYFileOperations that wraps the TTY is also returned.
-func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID, *host.TTYFileDescription, error) {
+func (proc *Proc) execAsync(args *ExecArgs, owner *kernel.ContainerCPUOwner) (*kernel.ThreadGroup, kernel.ThreadID, *host.TTYFileDescription, error) {
+	if err := proc.Kernel.ValidateContainerCPUOwner(args.ContainerID, owner); err != nil {
+		return nil, 0, nil, err
+	}
 	creds := auth.NewUserCredentials(
 		args.KUID,
 		args.KGID,
@@ -134,10 +152,13 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 		UTSNamespace:         proc.Kernel.RootUTSNamespace(),
 		IPCNamespace:         proc.Kernel.RootIPCNamespace(),
 		ContainerID:          args.ContainerID,
+		ContainerCPUOwner:    owner,
 		PIDNamespace:         pidns,
 		InitialCgroupV2:      args.InitialCgroupV2,
 		CgroupNamespace:      args.CgroupNamespace,
 		Origin:               kernel.OriginExec,
+		Start:                true,
+		InitialSyscallFilter: args.SeccompFilter,
 	}
 	ctx := initArgs.NewContext(proc.Kernel)
 
@@ -195,6 +216,14 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 	} else {
 		resolved, err := user.ResolveExecutablePath(ctx, &initArgs)
 		if err != nil {
+			// A pinned namespace can outlive its deliberately destroyed
+			// gofer. LISAFS maps a disconnected transport to EIO. Preserve
+			// unrelated lookup and process-creation failures.
+			if owner != nil && (errors.Is(err, unix.EIO) || errors.Is(err, linuxerr.EIO)) {
+				if ownerErr := proc.Kernel.ValidateContainerCPUOwner(args.ContainerID, owner); ownerErr != nil {
+					err = errors.Join(ownerErr, err)
+				}
+			}
 			return nil, 0, nil, err
 		}
 		initArgs.Filename = resolved
@@ -215,6 +244,11 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 	}
 
 	if ttyFile != nil {
+		if exposed, err := fdimport.ExposeConsole(ctx, initArgs.MountNamespace, fdTable, ttyFile); err != nil {
+			log.Warningf("Console is not exposed in devpts: %v", err)
+		} else {
+			ttyFile = exposed
+		}
 		initArgs.TTY = ttyFile.TTY()
 	}
 
@@ -222,12 +256,30 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 	cgroupRegistry := proc.Kernel.CgroupRegistry()
 	initialCgrps := map[kernel.Cgroup]struct{}{}
 	for _, ctrl := range kernel.CgroupCtrls {
-		cg, err := cgroupRegistry.FindCgroup(ctx, ctrl, "/"+args.ContainerID)
-		if err != nil {
-			log.Warningf("cgroup mount for controller %v not found", ctrl)
+		ids, mapped := proc.Kernel.ContainerCgroupIDsForExec(args.ContainerID, ctrl)
+		if !mapped && !cgroupRegistry.IsControllerBound(ctrl) {
 			continue
 		}
-		initialCgrps[cg] = struct{}{}
+		for _, id := range ids {
+			cg, err := cgroupRegistry.FindCgroup(ctx, ctrl, "/"+id)
+			if err != nil {
+				if mapped {
+					log.Warningf("cgroup mount for controller %v not found", ctrl)
+				}
+				continue
+			}
+			runtimeGroup := mapped && proc.Kernel.ContainerCgroupV1Matches(args.ContainerID, ctrl, cg.ID())
+			if !runtimeGroup && !cg.HasContainerCPUOwner(owner) {
+				cg.DecRef(ctx)
+				continue
+			}
+			if !mapped {
+				proc.Kernel.RememberContainerCgroupForExec(args.ContainerID, owner, ctrl, id)
+			}
+			defer cg.DecRef(ctx)
+			initialCgrps[cg] = struct{}{}
+			break
+		}
 	}
 	if len(initialCgrps) > 0 {
 		initArgs.InitialCgroups = initialCgrps
@@ -238,16 +290,6 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 	if err != nil {
 		return nil, 0, nil, err
 	}
-
-	if args.SeccompProgram != nil {
-		task := tg.Leader()
-		if err := task.AppendSyscallFilter(*args.SeccompProgram, true); err != nil {
-			return nil, 0, nil, fmt.Errorf("appending seccomp filters: %w", err)
-		}
-	}
-
-	// Start the newly created process.
-	proc.Kernel.StartProcess(tg)
 
 	return tg, tid, ttyFile, nil
 }
@@ -362,20 +404,16 @@ func ttyName(tty *kernel.TTY) string {
 	if tty == nil {
 		return "?"
 	}
-	return fmt.Sprintf("pts/%d", tty.Index())
+	if major, minor := linux.DecodeDeviceID(tty.DeviceID()); major == linux.UNIX98_PTY_REPLICA_MAJOR {
+		return fmt.Sprintf("pts/%d", minor)
+	}
+	// The tty has no node in devpts, so it has no name.
+	return "?"
 }
 
 // ContainerUsage retrieves per-container CPU usage.
 func ContainerUsage(kr *kernel.Kernel) map[string]uint64 {
-	cusage := make(map[string]uint64)
-	for _, tg := range kr.TaskSet().Root.ThreadGroups() {
-		// We want each tg's usage including reaped children.
-		cid := tg.Leader().ContainerID()
-		stats := tg.CPUStats()
-		stats.Accumulate(tg.JoinedChildCPUStats())
-		cusage[cid] += uint64(stats.UserTime.Nanoseconds()) + uint64(stats.SysTime.Nanoseconds())
-	}
-	return cusage
+	return kr.ContainerCPUUsage()
 }
 
 // unpackFiles unpacks the file descriptor map and, if applicable, the file

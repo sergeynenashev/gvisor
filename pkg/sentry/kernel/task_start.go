@@ -103,6 +103,9 @@ type TaskConfig struct {
 	// ContainerID is the container the new task belongs to.
 	ContainerID string
 
+	// ContainerCPUOwner is inherited independently of cgroup membership.
+	ContainerCPUOwner *ContainerCPUOwner
+
 	// InitialCgroups are the cgroups the container is initialised to.
 	InitialCgroups map[Cgroup]struct{}
 
@@ -171,6 +174,9 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		cleanup()
 		return nil, err
 	}
+	// The new task holds a reference on its Landlock domain. The domain
+	// remains alive until here because the caller's credentials refer to it.
+	t.LandlockDomain().IncRef()
 	return t, nil
 }
 
@@ -194,6 +200,29 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		if inhTTY != nil {
 			inhTTY.DecRef(ctx)
 		}
+	}()
+
+	// Reserve cgroup PIDs controller charge. This is either committed when the
+	// new task enters the cgroup below, or rolled back on failure.
+	// Register the defer before cu.Clean() so rollback and DecRef run after
+	// locks in cu are released.
+	var (
+		t                  *Task
+		cg                 Cgroup
+		charged, committed bool
+	)
+	defer func() {
+		if !charged {
+			return
+		}
+		if !committed {
+			if err := cg.Charge(t, CgroupControllerPIDs, CgroupResourcePID, -1); err != nil {
+				panic(fmt.Sprintf("Failed to clean up PIDs charge on task creation failure: %v", err))
+			}
+		}
+		// Ref from ChargeFor. Note that we need to drop this outside of
+		// TaskSet.mu critical sections.
+		cg.DecRef(ctx)
 	}()
 
 	var cu cleanup.Cleanup
@@ -228,40 +257,41 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		cachedKillSeq = cgroup2.KillSeq()
 	}
 
-	t := &Task{
+	t = &Task{
 		taskNode: taskNode{
 			tg:       tg,
 			parent:   cfg.Parent,
 			children: make(map[*Task]struct{}),
 		},
-		runState:        (*runApp)(nil),
-		interruptChan:   make(chan struct{}, 1),
-		signalMask:      atomicbitops.FromUint64(uint64(cfg.SignalMask)),
-		signalStack:     linux.SignalStack{Flags: linux.SS_DISABLE},
-		image:           *image,
-		fdTable:         cfg.FDTable,
-		k:               cfg.Kernel,
-		ptraceTracees:   make(map[*Task]struct{}),
-		allowedCPUMask:  cfg.AllowedCPUMask.Copy(),
-		ioUsage:         &usage.IO{},
-		niceness:        cfg.Niceness,
-		utsns:           cfg.UTSNamespace,
-		ipcns:           cfg.IPCNamespace,
-		cgroupns:        cfg.CgroupNamespace,
-		mountNamespace:  cfg.MountNamespace,
-		rseqCPU:         -1,
-		rseqAddr:        cfg.RSeqAddr,
-		rseqSignature:   cfg.RSeqSignature,
-		futexWaiter:     futex.NewWaiter(),
-		containerID:     cfg.ContainerID,
-		cgroups:         make(map[Cgroup]struct{}),
-		userCounters:    cfg.UserCounters,
-		sessionKeyring:  cfg.SessionKeyring,
-		personality:     atomicbitops.FromUint32(cfg.Personality),
-		Origin:          cfg.Origin,
-		onDestroyAction: make(map[TaskDestroyAction]struct{}),
-		noNewPrivs:      cfg.NoNewPrivs,
-		cgroup2:         cgroup2,
+		runState:          (*runApp)(nil),
+		interruptChan:     make(chan struct{}, 1),
+		signalMask:        atomicbitops.FromUint64(uint64(cfg.SignalMask)),
+		signalStack:       linux.SignalStack{Flags: linux.SS_DISABLE},
+		image:             *image,
+		fdTable:           cfg.FDTable,
+		k:                 cfg.Kernel,
+		ptraceTracees:     make(map[*Task]struct{}),
+		allowedCPUMask:    cfg.AllowedCPUMask.Copy(),
+		ioUsage:           &usage.IO{},
+		niceness:          cfg.Niceness,
+		utsns:             cfg.UTSNamespace,
+		ipcns:             cfg.IPCNamespace,
+		cgroupns:          cfg.CgroupNamespace,
+		mountNamespace:    cfg.MountNamespace,
+		rseqCPU:           -1,
+		rseqAddr:          cfg.RSeqAddr,
+		rseqSignature:     cfg.RSeqSignature,
+		futexWaiter:       futex.NewWaiter(),
+		containerID:       cfg.ContainerID,
+		containerCPUOwner: cfg.ContainerCPUOwner,
+		cgroups:           make(map[Cgroup]struct{}),
+		userCounters:      cfg.UserCounters,
+		sessionKeyring:    cfg.SessionKeyring,
+		personality:       atomicbitops.FromUint32(cfg.Personality),
+		Origin:            cfg.Origin,
+		onDestroyAction:   make(map[TaskDestroyAction]struct{}),
+		noNewPrivs:        cfg.NoNewPrivs,
+		cgroup2:           cgroup2,
 	}
 	t.netns = cfg.NetworkNamespace
 	t.creds.Store(cfg.Credentials)
@@ -273,35 +303,6 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	if cfg.makePIDFD {
 		t.pid = &pid{}
 		t.pid.t.Store(t)
-	}
-
-	// Reserve cgroup PIDs controller charge. This is either committed when the
-	// new task enters the cgroup below, or rolled back on failure.
-	// We may also get here from a non-task context (for example, when
-	// creating the init task, or from the exec control command). In these cases
-	// we skip charging the pids controller, as non-userspace task creation
-	// bypasses pid limits.
-	var (
-		cg                 Cgroup
-		charged, committed bool
-	)
-	if srcT != nil {
-		var err error
-		if charged, cg, err = srcT.ChargeFor(t, CgroupControllerPIDs, CgroupResourcePID, 1); err != nil {
-			return nil, err
-		}
-		if charged {
-			defer func() {
-				if !committed {
-					if err := cg.Charge(t, cg.Dentry, CgroupControllerPIDs, CgroupResourcePID, -1); err != nil {
-						panic(fmt.Sprintf("Failed to clean up PIDs charge on task creation failure: %v", err))
-					}
-				}
-				// Ref from ChargeFor. Note that we need to drop this outside of
-				// TaskSet.mu critical sections.
-				cg.DecRef(ctx)
-			}()
-		}
 	}
 
 	// If the task was the first to be added to the thread group, check if
@@ -319,6 +320,20 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// the system atomically.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+
+	// We may also get here from a non-task context (for example, when
+	// creating the init task, or from the exec control command). In these cases
+	// we skip charging the pids controller, as non-userspace task creation
+	// bypasses pid limits.
+	//
+	// Charge under TaskSet.mu so srcT cannot migrate between cgroups or have
+	// its cgroup hierarchy modified before t enters srcT's cgroups below.
+	if srcT != nil {
+		var err error
+		if charged, cg, err = srcT.ChargeFor(t, CgroupControllerPIDs, CgroupResourcePID, 1); err != nil {
+			return nil, err
+		}
+	}
 
 	// GetTTY takes the bond reference under srcT's signal mutex, so
 	// the IncRef cannot race with a final DecRef.
@@ -362,9 +377,14 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// If instead we see the post-kill seq no, then we will find the parent
 		// to have been killed() below.
 		cachedKillSeq = cgroup2.KillSeq()
-		if srcT != nil && srcT.killed() {
-			return nil, linuxerr.EINTR
-		}
+	}
+
+	// Reject task creation if the calling task already has SIGKILL pending.
+	// Together with ts.mu serialization against SendContainerSignal and
+	// cgroup.kill's KillSeq check above, this ensures racing forks cannot
+	// escape a container-wide or cgroup-wide SIGKILL.
+	if srcT != nil && srcT.killed() {
+		return nil, linuxerr.EINTR
 	}
 
 	abort, commitCgroupV2, err := cgroup2.CanEnter(ctx, t)

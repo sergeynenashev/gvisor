@@ -66,6 +66,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/timing"
+	"gvisor.dev/gvisor/runsc/boot/filter"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -243,6 +244,46 @@ func rdmaproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem
 	return nil
 }
 
+// A group may have been replaced at its recorded path since mount setup.
+func initialContainerV1Cgroups(ctx context.Context, k *kernel.Kernel, cid string) (map[kernel.Cgroup]struct{}, error) {
+	id, ok := k.ContainerCgroupID(cid)
+	if !ok {
+		return nil, fmt.Errorf("container %q has no runtime cgroup mapping", cid)
+	}
+	groups := make(map[kernel.Cgroup]struct{}, len(kernel.CgroupCtrls))
+	cu := cleanup.Make(func() {
+		for cg := range groups {
+			cg.DecRef(ctx)
+		}
+	})
+	defer cu.Clean()
+	for _, ctrl := range kernel.CgroupCtrls {
+		cg, err := k.CgroupRegistry().FindCgroup(ctx, ctrl, "/"+id)
+		if err != nil {
+			return nil, fmt.Errorf("cgroup mount for controller %v not found: %w", ctrl, err)
+		}
+		if !k.ContainerCgroupV1Matches(cid, ctrl, cg.ID()) {
+			cg.DecRef(ctx)
+			return nil, fmt.Errorf("runtime cgroup for controller %v changed during setup", ctrl)
+		}
+		groups[cg] = struct{}{}
+	}
+	cu.Release()
+	return groups, nil
+}
+
+// A rejected placement must not retain the process's newly created namespace.
+func assignInitialContainerV1Cgroups(ctx context.Context, k *kernel.Kernel, cid string, procArgs *kernel.CreateProcessArgs) error {
+	groups, err := initialContainerV1Cgroups(ctx, k, cid)
+	if err != nil {
+		procArgs.MountNamespace.DecRef(ctx)
+		procArgs.MountNamespace = nil
+		return err
+	}
+	procArgs.InitialCgroups = groups
+	return nil
+}
+
 func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *containerMounter, procArgs *kernel.CreateProcessArgs) error {
 	// Create context with root credentials to mount the filesystem (the current
 	// user may not be privileged enough).
@@ -263,16 +304,8 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 	// If cgroups are mounted, then only check for the cgroup mounts per
 	// container. Otherwise the root cgroups will be enabled.
 	if mntr.cgroupsMounted && info.conf.InSandboxCgroup != config.InSandboxCgroupV2 {
-		cgroupRegistry := mntr.l.k.CgroupRegistry()
-		for _, ctrl := range kernel.CgroupCtrls {
-			cg, err := cgroupRegistry.FindCgroup(ctx, ctrl, "/"+mntr.containerID)
-			if err != nil {
-				return fmt.Errorf("cgroup mount for controller %v not found", ctrl)
-			}
-			if procArgs.InitialCgroups == nil {
-				procArgs.InitialCgroups = make(map[kernel.Cgroup]struct{}, len(kernel.CgroupCtrls))
-			}
-			procArgs.InitialCgroups[cg] = struct{}{}
+		if err := assignInitialContainerV1Cgroups(rootCtx, mntr.l.k, info.cid, procArgs); err != nil {
+			return err
 		}
 	}
 
@@ -310,7 +343,7 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 // mandatory mounts that are required by the OCI specification.
 //
 // This function must NOT add/remove any gofer mounts or change their order.
-func compileMounts(spec *specs.Spec, conf *config.Config, containerID string) []specs.Mount {
+func compileMounts(spec *specs.Spec, conf *config.Config) []specs.Mount {
 	// Keep track of whether proc and sys were mounted.
 	var procMounted, sysMounted, devMounted, devptsMounted, cgroupsMounted bool
 	var mounts []specs.Mount
@@ -387,8 +420,9 @@ func compileMounts(spec *specs.Spec, conf *config.Config, containerID string) []
 	return mounts
 }
 
-// goferMountData creates a slice of gofer mount data.
-func goferMountData(fd int, fa config.FileAccessType, conf *config.Config, suppressDirectFS bool) []string {
+// goferMountData creates a slice of gofer mount data for a mount with gofer
+// mount config mc.
+func goferMountData(fd int, fa config.FileAccessType, conf *config.Config, mc specutils.GoferMountConf) []string {
 	opts := []string{
 		"trans=fd",
 		"rfdno=" + strconv.Itoa(fd),
@@ -397,7 +431,7 @@ func goferMountData(fd int, fa config.FileAccessType, conf *config.Config, suppr
 	if fa == config.FileAccessShared {
 		opts = append(opts, "cache=remote_revalidating")
 	}
-	if conf.DirectFS && !suppressDirectFS {
+	if usesDirectFS(conf, mc) {
 		opts = append(opts, "directfs")
 	}
 	if !conf.HostFifo.AllowOpen() {
@@ -435,7 +469,13 @@ func parseMountOption(opt string, allowedKeys ...string) (bool, error) {
 	if len(kv) > 2 {
 		return false, fmt.Errorf("invalid option %q", opt)
 	}
-	return slices.Contains(allowedKeys, kv[0]), nil
+	if !slices.Contains(allowedKeys, kv[0]) {
+		return false, nil
+	}
+	if strings.ContainsRune(opt, ',') {
+		return false, fmt.Errorf("invalid option %q: contains ','", opt)
+	}
+	return true, nil
 }
 
 type fdDispenser struct {
@@ -502,6 +542,13 @@ type containerMounter struct {
 	// rootfsUpperTarFD is the file descriptor to the tar file containing the rootfs
 	// upper layer changes.
 	rootfsUpperTarFD *fd.FD
+
+	// conf is the container's configuration.
+	conf *config.Config
+
+	// hostFS is the host filesystem access that the sandbox seccomp filters
+	// allow.
+	hostFS filter.HostFSAccess
 }
 
 // +checklocks:l.mu
@@ -509,7 +556,7 @@ func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
 	return &containerMounter{
 		l:                 l,
 		root:              info.spec.Root,
-		mounts:            compileMounts(info.spec, info.conf, info.procArgs.ContainerID),
+		mounts:            compileMounts(info.spec, info.conf),
 		goferFDs:          fdDispenser{fds: info.goferFDs},
 		goferFilestoreFDs: fdDispenser{fds: info.goferFilestoreFDs},
 		devGoferFD:        info.devGoferFD,
@@ -518,6 +565,8 @@ func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
 		containerID:       info.cid,
 		containerName:     info.containerName,
 		rootfsUpperTarFD:  info.rootfsUpperTarFD,
+		conf:              info.conf,
+		hostFS:            l.hostFS,
 	}
 }
 
@@ -544,12 +593,17 @@ func getMountAccessType(conf *config.Config, hint *sentryapi.MountHint) config.F
 func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Credentials, spec *specs.Spec, conf *config.Config, rootProcArgs *kernel.CreateProcessArgs) (*vfs.MountNamespace, error) {
 	log.Infof("Configuring container's file system")
 
-	mns, err := c.createMountNamespace(rootCtx, spec, conf, rootCreds)
+	mns, err := c.createMountNamespace(rootCtx, conf, rootCreds)
 	if err != nil {
 		return nil, fmt.Errorf("creating mount namespace: %w", err)
 	}
-	rootProcArgs.StartupTimeline.Reached("rootfs mounted")
 	rootProcArgs.MountNamespace = mns
+	cu := cleanup.Make(func() {
+		rootProcArgs.MountNamespace = nil
+		mns.DecRef(rootCtx)
+	})
+	defer cu.Clean()
+	rootProcArgs.StartupTimeline.Reached("rootfs mounted")
 
 	root := mns.Root(rootCtx)
 	defer root.DecRef(rootCtx)
@@ -571,20 +625,24 @@ func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Cre
 		return nil, fmt.Errorf("mounting submounts: %w", err)
 	}
 	rootProcArgs.StartupTimeline.Reached("submounts mounted")
+	cu.Release()
 
 	return mns, nil
 }
 
 // createMountNamespace creates the container's root mount and namespace.
-func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs.Spec, conf *config.Config, creds *auth.Credentials) (*vfs.MountNamespace, error) {
-	ioFD := c.goferFDs.remove()
+func (c *containerMounter) createMountNamespace(ctx context.Context, conf *config.Config, creds *auth.Credentials) (*vfs.MountNamespace, error) {
 	rootfsConf := c.goferMountConfs[0]
-
-	rootfsHint, err := sentryapi.NewRootfsHint(spec)
-	if err != nil {
-		return nil, fmt.Errorf("parsing rootfs hint: %w", err)
+	if err := checkRootfsConf(rootfsConf); err != nil {
+		return nil, err
 	}
-	suppressDirectFS := rootfsHint != nil && rootfsHint.SuppressDirectFS
+
+	need := hostFSAccess(conf, rootfsConf, rootfsConf.ShouldUseOverlayfs())
+	if err := c.checkHostFSAccess(need, "root mount", "/"); err != nil {
+		return nil, err
+	}
+
+	ioFD := c.goferFDs.remove()
 
 	var (
 		fsName string
@@ -594,7 +652,7 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs
 	case rootfsConf.ShouldUseLisafs():
 		fsName = gofer.Name
 
-		data := goferMountData(ioFD, conf.FileAccess, conf, suppressDirectFS)
+		data := goferMountData(ioFD, conf.FileAccess, conf, rootfsConf)
 
 		// We can't check for overlayfs here because sandbox is chroot'ed and gofer
 		// can only send mount options for specs.Mounts (specs.Root is missing
@@ -806,8 +864,34 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		}
 	}
 
+	// Propagate the lower layer's root's owner, group, and mode to the upper
+	// layer's root for consistency with VFS1.
+	upperRootSetStat := vfs.SetStatOptions{
+		Stat: linux.Statx{
+			Mask: (linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE) & stat.Mask,
+			UID:  stat.UID,
+			GID:  stat.GID,
+			Mode: stat.Mode,
+		},
+	}
+
 	// We need to hide the filestore from the containerized application.
 	if mountConf.IsSelfBacked() {
+		// The whiteout is internal and must not change the mtime of the upper
+		// layer's root, which may come from a filesystem checkpoint. Creating
+		// the whiteout does not change atime, and checkpoints do not keep ctime.
+		upperRootPop := &vfs.PathOperation{
+			Root:  upperRootVD,
+			Start: upperRootVD,
+		}
+		upperRootStat, err := c.l.k.VFS().StatAt(ctx, creds, upperRootPop, &vfs.StatOptions{
+			Mask: linux.STATX_MTIME,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to stat upper layer's root: %w", err)
+		}
+		upperRootSetStat.Stat.Mask |= linux.STATX_MTIME
+		upperRootSetStat.Stat.Mtime = upperRootStat.Mtime
 		if err := overlay.CreateWhiteout(ctx, c.l.k.VFS(), creds, &vfs.PathOperation{
 			Root:  upperRootVD,
 			Start: upperRootVD,
@@ -817,19 +901,10 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		}
 	}
 
-	// Propagate the lower layer's root's owner, group, and mode to the upper
-	// layer's root for consistency with VFS1.
 	err = c.l.k.VFS().SetStatAt(ctx, creds, &vfs.PathOperation{
 		Root:  upperRootVD,
 		Start: upperRootVD,
-	}, &vfs.SetStatOptions{
-		Stat: linux.Statx{
-			Mask: (linux.STATX_UID | linux.STATX_GID | linux.STATX_MODE) & stat.Mask,
-			UID:  stat.UID,
-			GID:  stat.GID,
-			Mode: stat.Mode,
-		},
-	})
+	}, &upperRootSetStat)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -843,7 +918,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 }
 
 func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, timeline *timing.Timeline) error {
-	mounts, err := c.prepareMounts()
+	mounts, err := c.prepareMounts(conf)
 	if err != nil {
 		return err
 	}
@@ -857,7 +932,7 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 			err error
 		)
 
-		if submount.hint != nil && submount.hint.ShouldShareMount() {
+		if submount.shared() {
 			sharedMount, err := c.getSharedMount(ctx, spec, conf, submount, creds)
 			if err != nil {
 				return fmt.Errorf("getting shared mount %q: %w", submount.hint.Name, err)
@@ -925,38 +1000,140 @@ type mountInfo struct {
 	filestoreFD    *fd.FD
 }
 
-func (c *containerMounter) prepareMounts() ([]mountInfo, error) {
-	// If device gofer exists, connect to it.
-	if c.devGoferFD != nil {
-		if err := c.l.k.AddDevGofer(c.containerName, c.devGoferFD.Release()); err != nil {
-			return nil, err
-		}
+// shared returns true if m is mounted from a shared master mount.
+func (m *mountInfo) shared() bool {
+	return m.hint != nil && m.hint.ShouldShareMount()
+}
+
+// checkRootfsConf returns an error if mc, the gofer mount config of the root of
+// a container, is for a non-directory.
+func checkRootfsConf(mc specutils.GoferMountConf) error {
+	if mc.NonDir {
+		return fmt.Errorf("root gofer mount config %v is for a non-directory", mc)
 	}
-	// Associate bind mounts with their FDs before sorting since there is an
-	// undocumented assumption that FDs are dispensed in the order in which
-	// they are required by mounts.
-	var mounts []mountInfo
+	return nil
+}
+
+// usesDirectFS returns true if the Sentry uses directfs for a mount with gofer
+// mount config mc.
+func usesDirectFS(conf *config.Config, mc specutils.GoferMountConf) bool {
+	return conf.DirectFS && !mc.SuppressDirectFS && mc.ShouldUseLisafs()
+}
+
+// hostFSAccess returns the access to the host filesystem that the Sentry needs
+// for a mount with gofer mount config mc, with an overlay on top if overlaid.
+func hostFSAccess(conf *config.Config, mc specutils.GoferMountConf, overlaid bool) filter.HostFSAccess {
+	switch {
+	case !usesDirectFS(conf, mc):
+		return filter.HostFSNone
+	case overlaid:
+		return filter.HostFSReadOnly
+	case mc.NonDir:
+		return filter.HostFSReadWriteExistingFiles
+	default:
+		return filter.HostFSReadWrite
+	}
+}
+
+// allowsHostFSAccess returns true if the seccomp filters of the sandbox allow
+// need access to the host filesystem.
+func (c *containerMounter) allowsHostFSAccess(need filter.HostFSAccess) bool {
+	return need <= c.hostFS || c.l.root.conf.DisableSeccomp
+}
+
+// checkHostFSAccess returns an error if the seccomp filters of the sandbox do
+// not allow need access to the host filesystem. what and dest identify the
+// check in the error.
+func (c *containerMounter) checkHostFSAccess(need filter.HostFSAccess, what, dest string) error {
+	if c.allowsHostFSAccess(need) {
+		return nil
+	}
+	return fmt.Errorf("%s %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", what, dest, need, c.hostFS)
+}
+
+// checkMountRootType checks the access to the host filesystem that a mount
+// needs once the file type of its root is known. A mount that needs
+// HostFSReadWriteExistingFiles needs HostFSReadWrite if its root is a directory
+// or a symlink (directfs changes the times of a symlink through its path in
+// /proc/self/fd).
+func (c *containerMounter) checkMountRootType(need filter.HostFSAccess, rootMode linux.FileMode, dest string) error {
+	if need != filter.HostFSReadWriteExistingFiles {
+		return nil
+	}
+	switch {
+	case rootMode.IsDir():
+		return c.checkHostFSAccess(filter.HostFSReadWrite, "directory mount", dest)
+	case rootMode.FileType() == linux.S_IFLNK:
+		return c.checkHostFSAccess(filter.HostFSReadWrite, "symlink mount", dest)
+	default:
+		return nil
+	}
+}
+
+// mountInfos returns a mountInfo for each mount in mounts, in order. Each mount
+// that has a gofer mount config gets the next config in mountConfs, whose first
+// entry is the config of the root. In place, mountInfos changes non-EROFS
+// mounts with a bind or rbind option to bind mounts, and mounts whose config is
+// tmpfs to tmpfs mounts. The returned entries point into mounts. It returns an error if
+// the mounts do not use exactly the configs in mountConfs.
+func mountInfos(mounts []specs.Mount, mountConfs []specutils.GoferMountConf, mountHints *sentryapi.PodMountHints) ([]mountInfo, error) {
+	infos := make([]mountInfo, 0, len(mounts))
 	goferMntIdx := 1 // First index is for rootfs.
-	for i := range c.mounts {
+	for i := range mounts {
 		info := mountInfo{
-			mount: &c.mounts[i],
-			hint:  c.l.mountHints.FindMount(c.mounts[i].Source),
+			mount: &mounts[i],
+			hint:  mountHints.FindMount(mounts[i].Source),
 		}
-		specutils.MaybeConvertToBindMount(info.mount)
+		isErofs := specutils.IsErofsMount(*info.mount)
+		if !isErofs {
+			specutils.MaybeConvertToBindMount(info.mount)
+		}
 		if specutils.HasMountConfig(*info.mount) {
-			info.goferMountConf = c.goferMountConfs[goferMntIdx]
-			if info.goferMountConf.ShouldUseLisafs() || info.goferMountConf.ShouldUseErofs() {
-				info.goferFD = c.goferFDs.removeAsFD()
+			if goferMntIdx >= len(mountConfs) {
+				return nil, fmt.Errorf("missing gofer mount config for mount %q (dest: %q)", info.mount.Source, info.mount.Destination)
 			}
-			if info.goferMountConf.IsFilestorePresent() {
-				info.filestoreFD = c.goferFilestoreFDs.removeAsFD()
+			info.goferMountConf = mountConfs[goferMntIdx]
+			if !info.goferMountConf.ShouldUseTmpfs() && info.goferMountConf.ShouldUseErofs() != isErofs {
+				return nil, fmt.Errorf("mount %q (dest: %q, type: %q) does not match gofer mount config %v", info.mount.Source, info.mount.Destination, info.mount.Type, info.goferMountConf)
 			}
 			if info.goferMountConf.ShouldUseTmpfs() {
 				specutils.ChangeMountType(info.mount, tmpfs.Name)
 			}
 			goferMntIdx++
 		}
-		mounts = append(mounts, info)
+		infos = append(infos, info)
+	}
+	if goferMntIdx != len(mountConfs) {
+		return nil, fmt.Errorf("got %d gofer mount configs for submounts, want %d", len(mountConfs)-1, goferMntIdx-1)
+	}
+	return infos, nil
+}
+
+func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, error) {
+	// If device gofer exists, connect to it.
+	if c.devGoferFD != nil {
+		if conf.DirectFS {
+			if err := c.checkHostFSAccess(filter.HostFSReadWrite, "device gofer", "/dev"); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.l.k.AddDevGofer(c.containerName, c.devGoferFD.Release()); err != nil {
+			return nil, err
+		}
+	}
+	mounts, err := mountInfos(c.mounts, c.goferMountConfs, c.l.mountHints)
+	if err != nil {
+		return nil, err
+	}
+	// The gofer FDs are in mount order. Assign them before sorting the mounts.
+	for i := range mounts {
+		info := &mounts[i]
+		if info.goferMountConf.ShouldUseLisafs() || info.goferMountConf.ShouldUseErofs() {
+			info.goferFD = c.goferFDs.removeAsFD()
+		}
+		if info.goferMountConf.IsFilestorePresent() {
+			info.filestoreFD = c.goferFilestoreFDs.removeAsFD()
+		}
 	}
 	if err := c.checkDispenser(); err != nil {
 		return nil, err
@@ -985,6 +1162,10 @@ func (c *containerMounter) getPathMode(ctx context.Context, creds *auth.Credenti
 }
 
 func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, submount *mountInfo) (*vfs.Mount, error) {
+	need := hostFSAccess(conf, submount.goferMountConf, submount.goferMountConf.ShouldUseOverlayfs())
+	if err := c.checkHostFSAccess(need, "mount", submount.mount.Destination); err != nil {
+		return nil, err
+	}
 	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
 	if err != nil {
 		return nil, fmt.Errorf("mountOptions failed: %w", err)
@@ -1030,6 +1211,9 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	if err != nil {
 		return nil, fmt.Errorf("stat mount %q (dest: %q): %w", mount.Source, mount.Destination, err)
 	}
+	if err := c.checkMountRootType(need, rootMode, mount.Destination); err != nil {
+		return nil, err
+	}
 	if err := c.makeMountPoint(ctx, creds, mns, mount.Destination, rootMode); err != nil {
 		return nil, fmt.Errorf("creating mount point %q: %w", mount.Destination, err)
 	}
@@ -1059,9 +1243,12 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 	// Find filesystem name and FS specific data field.
 	switch m.mount.Type {
 	case devpts.Name:
-		// /dev/ptmx is a symlink to pts/ptmx, so make ptmx usable by everyone, as
-		// container runtimes do. Linux and devpts default ptmxmode to 0000.
-		data = []string{"ptmxmode=0666"}
+		// Each container gets its own devpts instance, as with container
+		// runtimes, so that ptys and consoles of one container are not
+		// visible in other containers. /dev/ptmx is a symlink to pts/ptmx,
+		// so make ptmx usable by everyone, as container runtimes do. Linux
+		// and devpts default ptmxmode to 0000.
+		data = []string{"newinstance", "ptmxmode=0666"}
 
 	case dev.Name, devtmpfs.Name, cgroup2fs.Name:
 		// Nothing to do.
@@ -1127,7 +1314,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		if err != nil {
 			return "", nil, err
 		}
-		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.hint != nil && m.hint.SuppressDirectFS)...)
+		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.goferMountConf)...)
 		internalData = gofer.InternalFilesystemOptions{
 			UniqueID: checkpoint.ResourceID{
 				ContainerName: containerName,
@@ -1179,7 +1366,7 @@ func ParseMountOptions(opts []string) *vfs.MountOptions {
 	// Note: update mountHint.CheckCompatible when more options are added.
 	for _, o := range opts {
 		switch o {
-		case "ro":
+		case "ro", "rro":
 			mountOpts.ReadOnly = true
 		case "noatime":
 			mountOpts.Flags.NoATime = true
@@ -1275,9 +1462,10 @@ func (c *containerMounter) mountTmp(ctx context.Context, spec *specs.Spec, conf 
 	root := mns.Root(ctx)
 	defer root.DecRef(ctx)
 	pop := vfs.PathOperation{
-		Root:  root,
-		Start: root,
-		Path:  fspath.Parse("/tmp"),
+		Root:               root,
+		Start:              root,
+		Path:               fspath.Parse("/tmp"),
+		FollowFinalSymlink: true,
 	}
 	fd, err := c.l.k.VFS().OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECTORY})
 	switch {
@@ -1394,6 +1582,15 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 	)
 
 	if specHasCgroupMount(info.spec) {
+		if err := l.k.RegisterContainerCgroup(info.cid); err != nil {
+			return nil, err
+		}
+		keepMapping := false
+		defer func() {
+			if !keepMapping {
+				l.k.UnregisterContainerCgroup(info.cid)
+			}
+		}()
 		root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
 		pop := vfs.PathOperation{
 			Root:  root,
@@ -1402,11 +1599,10 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 		}
 		// EEXIST is tolerated to allow container ID reuse after a destroy that
 		// could not remove the cgroup.
-		if err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil &&
-			!linuxerr.Equals(linuxerr.EEXIST, err) {
+		err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755})
+		if err != nil && !linuxerr.Equals(linuxerr.EEXIST, err) {
 			return nil, fmt.Errorf("creating container cgroup %q: %w", info.cid, err)
 		}
-		var err error
 		vd, err = l.k.VFS().GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("resolving container cgroup %q: %w", info.cid, err)
@@ -1418,6 +1614,7 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 			return nil, fmt.Errorf("container cgroup %q is not a cgroup", info.cid)
 		}
 		info.procArgs.InitialCgroupV2 = cg
+		keepMapping = true
 	} else {
 		// No cgroup mount in the spec, no per-container cgroup.
 		cg = l.k.Cgroup2FS().RootCgroup()
@@ -1483,13 +1680,20 @@ func (l *Loader) findCgroupNamespace(path string) *kernel.CgroupNamespace {
 //
 // +checklocks:l.mu
 func (l *Loader) removeContainerCgroup2(cid string) {
-	if l.cgroup2Mount == nil {
+	id, owned := l.k.ContainerCgroupID(cid)
+	if !owned || !l.k.Cgroup2FS().EverMounted() {
 		return
 	}
 	ctx := l.k.SupervisorContext()
+	mnt := l.cgroup2Mount
+	if mnt == nil {
+		// Full restore loads the hierarchy without rebuilding Loader's mount.
+		mnt = cgroup2fs.NewInternalMount(l.k)
+		defer mnt.DecRef(ctx)
+	}
 	creds := auth.NewRootCredentials(l.k.RootUserNamespace())
-	root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
-	if err := l.removeCgroup2Subtree(ctx, creds, root, cid); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
+	root := vfs.MakeVirtualDentry(mnt, mnt.Root())
+	if err := l.removeCgroup2Subtree(ctx, creds, root, id); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
 		log.Warningf("Failed to remove cgroup of container %q: %v", cid, err)
 	}
 }
@@ -1548,6 +1752,7 @@ func (l *Loader) mountCgroupMounts(conf *config.Config, creds *auth.Credentials)
 				InternalMount: true,
 				InternalData:  internalData,
 			},
+			Internal: true,
 		}
 		fs, root, err := l.k.VFS().NewFilesystem(ctx, creds, "cgroup", cgroupfs.Name, mopts)
 		if err != nil {
@@ -1573,6 +1778,15 @@ func (l *Loader) mountCgroupMounts(conf *config.Config, creds *auth.Credentials)
 // with containerID as the directory name and then bind mounts this directory
 // inside the container's mount namespace.
 func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, submount *mountInfo) error {
+	if err := c.l.k.RegisterContainerCgroup(c.containerID, kernel.CgroupCtrls...); err != nil {
+		return err
+	}
+	keepMapping := false
+	defer func() {
+		if !keepMapping {
+			c.l.k.UnregisterContainerCgroup(c.containerID)
+		}
+	}()
 	root := mns.Root(ctx)
 	defer root.DecRef(ctx)
 
@@ -1634,14 +1848,35 @@ func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs
 			log.Infof("error in bind mounting %v", err)
 			return err
 		}
+		// Resolve the mounted target, which pins the group even if a guest
+		// replaces the source path while setup is in progress.
+		vd, err := c.l.k.VFS().GetDentryAt(mountCtx, creds, target, &vfs.GetDentryOptions{})
+		if err != nil {
+			return fmt.Errorf("resolving mounted cgroup for controller %s: %w", ctrl, err)
+		}
+		cg, ok := cgroupfs.CgroupFromDentry(vd.Dentry())
+		if !ok {
+			vd.DecRef(mountCtx)
+			return fmt.Errorf("mounted path for controller %s is not a v1 cgroup", ctrl)
+		}
+		err = c.l.k.SetContainerCgroupV1ID(c.containerID, ctrl, cg.ID())
+		vd.DecRef(mountCtx)
+		if err != nil {
+			return err
+		}
 	}
 	c.cgroupsMounted = true
+	keepMapping = true
 	return nil
 }
 
 // mountSharedMaster mounts the master of a volume that is shared among
 // containers in a pod.
 func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Spec, conf *config.Config, mntInfo *mountInfo, creds *auth.Credentials) (*vfs.Mount, error) {
+	need := hostFSAccess(conf, mntInfo.goferMountConf, false /* overlaid */)
+	if err := c.checkHostFSAccess(need, "mount", mntInfo.mount.Destination); err != nil {
+		return nil, err
+	}
 	// Mount the master using the options from the hint (mount annotations).
 	origOpts := mntInfo.mount.Options
 	mntInfo.mount.Options = mntInfo.hint.Mount.Options
@@ -1653,7 +1888,31 @@ func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Sp
 	if len(fsName) == 0 {
 		return nil, fmt.Errorf("mount type not supported %q", mntInfo.hint.Mount.Type)
 	}
-	return c.l.k.VFS().MountDisconnected(ctx, creds, "", fsName, opts)
+	mnt, err := c.l.k.VFS().MountDisconnected(ctx, creds, "", fsName, opts)
+	if err != nil {
+		return nil, err
+	}
+	if need == filter.HostFSReadWriteExistingFiles && !c.allowsHostFSAccess(filter.HostFSReadWrite) {
+		cu := cleanup.Make(func() {
+			mnt.DecRef(ctx)
+		})
+		defer cu.Clean()
+
+		vd := vfs.MakeVirtualDentry(mnt, mnt.Root())
+		rootPath := &vfs.PathOperation{
+			Root:  vd,
+			Start: vd,
+		}
+		rootMode, err := c.getPathMode(ctx, creds, rootPath)
+		if err != nil {
+			return nil, fmt.Errorf("stat shared mount %q (dest: %q): %w", mntInfo.mount.Source, mntInfo.mount.Destination, err)
+		}
+		if err := c.checkMountRootType(need, rootMode, mntInfo.mount.Destination); err != nil {
+			return nil, err
+		}
+		cu.Release()
+	}
+	return mnt, nil
 }
 
 // mountSharedSubmount binds mount to a previously mounted volume that is shared
@@ -1768,6 +2027,9 @@ func (c *containerMounter) makeMountPoint(
 // configureRestore returns an updated context.Context including filesystem
 // state used by restore defined by conf.
 func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
+	if err := checkRootfsConf(c.goferMountConfs[0]); err != nil {
+		return err
+	}
 	// Compare createMountNamespace(); rootfs always consumes a gofer FD and a
 	// filestore FD is consumed if the rootfs GoferMountConf indicates so.
 	rootKey := checkpoint.ResourceID{ContainerName: c.containerName, Path: "/"}
@@ -1784,14 +2046,14 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 		}
 	}
 	// prepareMounts() consumes the remaining FDs for submounts.
-	mounts, err := c.prepareMounts()
+	mounts, err := c.prepareMounts(c.conf)
 	if err != nil {
 		return err
 	}
 	for i := range mounts {
 		submount := &mounts[i]
 
-		if submount.hint != nil && submount.hint.ShouldShareMount() {
+		if submount.shared() {
 			if restoreMnts.sharedMfs[submount.hint.Name] {
 				// This shared mount has already been restored by another container.
 				if submount.goferFD != nil {
@@ -1850,6 +2112,9 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		}
 	}
 	if specutils.GPUFunctionalityRequestedViaHook(info.spec, info.conf) {
+		if info.nvproxyDevInfo == nil {
+			return fmt.Errorf("container requests GPU functionality via the NVIDIA hook, but nvproxy is not enabled in the sandbox")
+		}
 		// When using nvidia-container-runtime-hook, devices are not injected into
 		// spec.Linux.Devices. So manually create appropriate device files.
 		nvidiaDevs := []specs.LinuxDevice{
@@ -1924,19 +2189,18 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 			}
 			log.Infof("Switching %v device major number from %d to %d", devSpec.Path, devSpec.Major, major)
 		}
-	} else if devSpec.Path == "/dev/nvidia-uvm" || devSpec.Path == "/dev/nvidia-uvm-tools" {
-		if info.nvproxyDevInfo.UVMDevMajor != 0 && major != info.nvproxyDevInfo.UVMDevMajor {
-			major = info.nvproxyDevInfo.UVMDevMajor
-			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
+	} else if nvInfo := info.nvproxyDevInfo; nvInfo != nil {
+		var nvMajor uint32
+		switch {
+		case devSpec.Path == "/dev/nvidia-uvm" || devSpec.Path == "/dev/nvidia-uvm-tools":
+			nvMajor = nvInfo.UVMDevMajor
+		case strings.HasPrefix(devSpec.Path, "/dev/nvidia-caps/"):
+			nvMajor = nvInfo.CapsDevMajor
+		case strings.HasPrefix(devSpec.Path, "/dev/nvidia-caps-imex-channels/"):
+			nvMajor = nvInfo.CapsIMEXChannelsDevMajor
 		}
-	} else if strings.HasPrefix(devSpec.Path, "/dev/nvidia-caps/") {
-		if info.nvproxyDevInfo.CapsDevMajor != 0 && major != info.nvproxyDevInfo.CapsDevMajor {
-			major = info.nvproxyDevInfo.CapsDevMajor
-			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
-		}
-	} else if strings.HasPrefix(devSpec.Path, "/dev/nvidia-caps-imex-channels/") {
-		if info.nvproxyDevInfo.CapsIMEXChannelsDevMajor != 0 && major != info.nvproxyDevInfo.CapsIMEXChannelsDevMajor {
-			major = info.nvproxyDevInfo.CapsIMEXChannelsDevMajor
+		if nvMajor != 0 && major != nvMajor {
+			major = nvMajor
 			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
 		}
 	}

@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"math/bits"
 	"os"
@@ -113,12 +114,22 @@ const (
 
 	// noRootContainerKey marks a checkpoint of a sandbox with no root container.
 	noRootContainerKey = "no_root_container"
+
+	// hostFSKey is the metadata key for the access to the host filesystem
+	// that the seccomp filters of the checkpointed sandbox allow.
+	hostFSKey = "host_fs"
 )
 
 // SaveAsync starts a goroutine to save the kernel. Implements kernel.Saver.
 func (l *Loader) SaveAsync() (err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// A rejected save must not consume donations or notify a pending restore
+	// as a failed checkpoint. Ready states cannot transition back to restore.
+	if l.state != started && l.state != restored {
+		return linuxerr.EBUSY
+	}
 
 	cu := cleanup.Make(func() {
 		// Save failed, unblock the callers as the workload will resume.
@@ -390,6 +401,10 @@ func (r *restorer) restore(l *Loader) error {
 	if restoreHost := l.root.conf.Network == config.NetworkHost; savedHost != restoreHost {
 		return fmt.Errorf("checkpoint created with %s networking cannot be restored with %s networking", savedNetwork, l.root.conf.Network)
 	}
+	hostFS, err := l.restoreHostFSAccess(r.containers, r.metadata)
+	if err != nil {
+		return err
+	}
 	r.timer.Reached("specs validated")
 
 	tscOffset, willJumpBackwards := r.computeTSCOffset()
@@ -413,6 +428,13 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Start the old watchdog before replacing it with a new one below.
 	l.watchdog.Start()
+
+	l.eventMu.Lock()
+	eventsCu := cleanup.Make(l.eventMu.Unlock)
+	defer eventsCu.Clean()
+	l.mu.Lock()
+	l.invalidateGoferMonitorsLocked()
+	l.mu.Unlock()
 
 	// Release the kernel and replace it with a new one that will be restored into.
 	var oldNvidiaDriverVersion nvconf.DriverVersion
@@ -460,20 +482,21 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	if err := l.pinRing.Finalize(); err != nil {
-		log.Warningf("Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
+		log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
 	}
 
 	// Seccomp filters have to be applied before vfs restore and before parsing
-	// the state file.
-	if err := l.installSeccompFilters(); err != nil {
-		return err
-	}
-
+	// the state file. Hold l.mu across filter installation and recording
+	// l.hostFS, matching Loader.run.
 	l.mu.Lock()
 	cu := cleanup.Make(func() {
 		l.mu.Unlock()
 	})
 	defer cu.Clean()
+	if err := l.installSeccompFilters(hostFS); err != nil {
+		return err
+	}
+	l.hostFS = hostFS
 
 	restoreMnts := restoreMounts{
 		fdmap:             make(map[checkpoint.ResourceID]int),
@@ -491,19 +514,11 @@ func (r *restorer) restore(l *Loader) error {
 				}
 			}
 		}
-		borrowedFDs := make(map[int]struct{})
-		for _, cont := range r.containers {
-			for _, customFD := range cont.passFDs {
-				borrowedFDs[customFD.host.FD()] = struct{}{}
-			}
-		}
 		closedFDs := make(map[int]struct{})
 		for _, rawFD := range restoreMnts.fdmap {
-			if _, borrowed := borrowedFDs[rawFD]; !borrowed {
-				if _, closed := closedFDs[rawFD]; !closed {
-					closedFDs[rawFD] = struct{}{}
-					_ = unix.Close(rawFD)
-				}
+			if _, closed := closedFDs[rawFD]; !closed {
+				closedFDs[rawFD] = struct{}{}
+				_ = unix.Close(rawFD)
 			}
 		}
 	})
@@ -526,7 +541,7 @@ func (r *restorer) restore(l *Loader) error {
 		}
 		for _, customFD := range cont.passFDs {
 			key := host.MakeResourceID(cont.containerName, customFD.guest)
-			restoreMnts.fdmap[key] = customFD.host.FD()
+			restoreMnts.fdmap[key] = customFD.host.Release()
 		}
 	}
 
@@ -609,6 +624,10 @@ func (r *restorer) restore(l *Loader) error {
 	l.root.procArgs = kernel.CreateProcessArgs{}
 	l.sandboxID = l.root.cid
 
+	if err := l.k.ValidateContainerMapping(l.containerIDs); err != nil {
+		return err
+	}
+
 	// Update all tasks in the system with:
 	// 1. their respective new container IDs.
 	// 2. the new hostname and domainname.
@@ -661,7 +680,9 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
-	l.k.RestoreContainerMapping(l.containerIDs)
+	if err := l.k.RestoreContainerMapping(l.containerIDs); err != nil {
+		return err
+	}
 	for cid, spec := range specsByCID {
 		if spec != nil && spec.Process != nil {
 			l.k.SetContainerEnv(cid, spec.Process.Env)
@@ -672,6 +693,12 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Refresh the control server with the newly created kernel.
 	l.ctrl.refreshHandlers()
+
+	l.checkpointMu.Lock()
+	l.eventMu.DowngradeLock()
+	eventsCu.Release()
+	postGuards := cleanup.Make(func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() })
+	defer postGuards.Clean()
 
 	// Release `l.mu` before calling into callbacks.
 	cu.Clean()
@@ -689,7 +716,7 @@ func (r *restorer) restore(l *Loader) error {
 	// but some restore tasks may still run in the background, and we don't
 	// want to block this function until they finish.
 	postRestoreTimeline := r.timer.Fork("postRestore")
-	go r.postRestore(l.k, postRestoreTimeline, r.timer)
+	go r.postRestore(l.k, postRestoreTimeline, r.timer, postGuards.Release())
 	r.timer = nil
 
 	return nil
@@ -710,34 +737,59 @@ func (l *Loader) restoreNamespacePathsLocked(proc *execProcess, spec *specs.Spec
 	}
 }
 
-func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer) {
+func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer, unlock func()) {
+	defer unlock()
 	defer timer.Log()
 	defer timeline.End()
-
 	timeline.Reached("scheduled")
-	if err := control.PostRestore(k, timeline); err != nil {
-		r.cm.onRestoreFailed(fmt.Errorf("post restore work failed: %w", err))
-		log.Warningf("Killing the sandbox after post restore work failed: %v", err)
+
+	fail := func(err error) {
+		r.cm.onRestoreFailed(err)
+		log.Warningf("Killing the sandbox after restore failed: %v", err)
 		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 		r.cm.l.stopIfKilled()
+	}
+	// PostRestore may wait for an application hook. Observe page loading
+	// independently so its failures are reported immediately.
+	// Both workers must be able to finish sending after a failure returns.
+	postRestoreResult := make(chan error, 1)
+	pageLoadResult := make(chan error, 1)
+	work := timeline.Fork("work")
+	go func() {
+		defer work.End()
+		postRestoreResult <- control.PostRestore(k, work)
+	}()
+	if r.asyncMFLoader == nil {
+		pageLoadResult <- nil
+	} else {
+		go func() {
+			pageLoadResult <- r.asyncMFLoader.Wait()
+		}()
+	}
+
+	var postRestoreErr error
+	select {
+	case postRestoreErr = <-postRestoreResult:
+	case err := <-pageLoadResult:
+		if err != nil {
+			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
+			return
+		}
+		pageLoadResult = nil
+		postRestoreErr = <-postRestoreResult
+	}
+	if postRestoreErr != nil {
+		fail(fmt.Errorf("post restore work failed: %w", postRestoreErr))
 		return
 	}
 	timeline.Reached("post restore done")
-
-	// Now that post restore work succeeded, increment the checkpoint gen
-	// manually. The count was saved while the previous kernel was being saved
-	// and checkpoint success was unknown at that time. Now we know the had
-	// checkpoint succeeded. Allow the application to proceed while pages may
-	// keep loading in the background.
+	// The saved count predates checkpoint completion. Increment it only
+	// after post-restore work succeeds.
 	k.IncCheckpointGenOnRestore()
 
-	// Wait for page loading to complete if happening in the background.
-	if r.asyncMFLoader != nil {
-		if err := r.asyncMFLoader.Wait(); err != nil {
-			r.cm.onRestoreFailed(fmt.Errorf("async MemoryFile loading failed: %w", err))
-			log.Warningf("Killing the sandbox after MemoryFile page loading failed: %v", err)
-			k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
-			r.cm.l.stopIfKilled()
+	if pageLoadResult != nil {
+		if err := <-pageLoadResult; err != nil {
+			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
 			return
 		}
 	}
@@ -865,7 +917,38 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 	return oldMachineCycles - curCycle, true
 }
 
+// waitForSaveStateLocked waits for restore before a save can notify checkpoint waiters.
+// +checklocks:l.mu
+func (l *Loader) waitForSaveStateLocked(hasFSSave bool) error {
+	for l.state == restoringStarted {
+		log.Infof("Waiting for restore before checkpoint")
+		l.restoreDone.Wait()
+	}
+	if l.state == restoreFailed {
+		return l.restoreErr
+	}
+	if l.state == started || l.state == restored {
+		return nil
+	}
+	err := fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
+	if l.state == created {
+		l.k.OnCheckpointAttempt(err)
+		if hasFSSave {
+			l.k.SignalAllFSSaveWaiters(err)
+		}
+	}
+	return err
+}
+
 func (l *Loader) save(o *controlapi.SaveOpts) error {
+	l.eventMu.RLock()
+	l.mu.Lock()
+	err := l.waitForSaveStateLocked(len(o.SplitFSCheckpointPaths) > 0)
+	l.mu.Unlock()
+	l.eventMu.RUnlock()
+	if err != nil {
+		return err
+	}
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
 		l.k.OnCheckpointAttempt(err)
@@ -881,16 +964,34 @@ func (l *Loader) save(o *controlapi.SaveOpts) error {
 
 // saveWithOpts saves the kernel with the given options.
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
-	// Fully serialize save operations, including post-save cleanup. See
-	// Loader.saveMu.
-	l.saveMu.Lock()
-	defer l.saveMu.Unlock()
+	l.eventMu.RLock()
+	l.mu.Lock()
+	if err = l.waitForSaveStateLocked(saveOpts.FSSaveOpts != nil); err != nil {
+		l.mu.Unlock()
+		l.eventMu.RUnlock()
+		return err
+	}
+	l.mu.Unlock()
+	l.checkpointMu.Lock()
+	guards := cleanup.Make(func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() })
+	defer guards.Clean()
 
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
 		// This closure is required to capture the final value of err.
 		if err == nil && saveOpts.Resume {
-			go l.postResume()
+			postUnlock := guards.Release()
+			resumeUnlock := postUnlock
+			if hasFSSave {
+				notified := make(chan struct{})
+				defer close(notified)
+				resumeUnlock = func() { <-notified; postUnlock() }
+			}
+			if resumeErr := l.startAsyncResume(resumeUnlock); resumeErr != nil {
+				guards.Add(postUnlock)
+				err = resumeErr
+				l.k.OnCheckpointAttempt(err)
+			}
 		} else {
 			l.k.OnCheckpointAttempt(err)
 		}
@@ -899,9 +1000,38 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		}
 	}()
 
+	if err := l.waitResumeForSave(); err != nil {
+		if errors.Is(err, errLoaderDestroyed) {
+			return err
+		}
+		return fmt.Errorf("previous resume failed: %w", err)
+	}
+
+	// Validate device metadata before helpers put accelerators into their
+	// checkpoint state. Keep the existing device-inventory snapshot timing.
 	if saveOpts.Metadata == nil {
 		saveOpts.Metadata = make(map[string]string)
 	}
+	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
+		return err
+	}
+	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
+		return err
+	}
+
+	// Helpers may start or remove containers. Freeze the final participant
+	// set only after preparation, then capture its metadata and CPU state.
+	if err := control.PreSave(l.k, saveOpts, execOpts); err != nil {
+		return err
+	}
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+
+	hostFS, err := l.hostFSAccessForSave()
+	if err != nil {
+		return err
+	}
+
 	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
 
 	// Save runsc version.
@@ -911,6 +1041,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	if l.noRootContainer.enabled {
 		saveOpts.Metadata[noRootContainerKey] = "true"
 	}
+	saveOpts.Metadata[hostFSKey] = hostFS.String()
 
 	// Save the sandbox's CPU features.
 	saveOpts.Metadata[sentryapi.CPUFeaturesKey] = strings.Join(l.k.FeatureSet().FeatureNames(), ",")
@@ -925,28 +1056,20 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
 
-	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
-		return err
-	}
-	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
-		return err
-	}
-
-	state := control.State{
-		Kernel:   l.k,
-		Watchdog: l.watchdog,
-	}
 	defer l.stopIfKilled()
-	return state.SaveWithOpts(saveOpts, execOpts)
+	return saveOpts.Save(l.k.SupervisorContext(), l.k, l.watchdog)
 }
 
-// postResume runs post-resume work and then completes the checkpoint attempt.
-func (l *Loader) postResume() {
-	err := control.PostResume(l.k, nil)
+// resume runs post checkpoint resume work.
+func (l *Loader) resume(op *resumeOp) {
+	err := control.PostResume(l.k, nil /* timeline */)
+	// Record checkpoint completion before unblocking the next save.
 	l.k.OnCheckpointAttempt(err)
+	op.finish(err)
 	if err != nil {
-		log.Warningf("Killing the sandbox after post resume work failed: %v", err)
+		log.Warningf("Killing the sandbox after resume work failed: %v", err)
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.stopIfKilled()
 	}
 }
 

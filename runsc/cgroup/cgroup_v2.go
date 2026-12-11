@@ -385,11 +385,16 @@ func (c *cgroupV2) CPUUsage() (uint64, error) {
 			return 0, err
 		}
 		if key == "usage_usec" {
+			if value > math.MaxUint64/1000 {
+				return 0, fmt.Errorf("%w: usage_usec overflows nanoseconds", ErrInvalidFormat)
+			}
 			return value * 1000, nil
 		}
 	}
-
-	return 0, nil
+	if err := sc.Err(); err != nil {
+		return 0, fmt.Errorf("reading cpu.stat: %w", err)
+	}
+	return 0, fmt.Errorf("%w: cpu.stat is missing usage_usec", ErrInvalidFormat)
 }
 
 // NumCPU returns the number of CPUs configured in 'cpuset/cpuset.cpus'.
@@ -913,33 +918,12 @@ func parseKeyValue(t string) (string, uint64, error) {
 		return "", 0, fmt.Errorf("line %q is not in key value format", t)
 	}
 
-	value, err := parseUint(parts[1], 10, 64)
+	value, err := strconv.ParseUint(parts[1], 10, 64)
 	if err != nil {
 		return "", 0, err
 	}
 
 	return parts[0], value, nil
-}
-
-// parseUint converts a string to an uint64 integer.
-// Negative values are returned at zero as, due to kernel bugs,
-// some of the memory cgroup stats can be negative.
-func parseUint(s string, base, bitSize int) (uint64, error) {
-	value, err := strconv.ParseUint(s, base, bitSize)
-	if err != nil {
-		intValue, intErr := strconv.ParseInt(s, base, bitSize)
-		// 1. Handle negative values greater than MinInt64 (and)
-		// 2. Handle negative values lesser than MinInt64
-		if intErr == nil && intValue < 0 {
-			return 0, nil
-		} else if errors.Is(intErr, strconv.ErrRange) && intValue < 0 {
-			return 0, nil
-		}
-
-		return value, err
-	}
-
-	return value, nil
 }
 
 // RangeToBits converts a text representation of a CPU mask (as written to
@@ -986,6 +970,15 @@ func RangeToBits(str string) ([]byte, error) {
 	if len(ret) == 0 {
 		// do not allow empty values
 		return nil, errors.New("empty value")
+	}
+
+	// systemd's AllowedCPUs/AllowedMemoryNodes properties use little-endian byte
+	// ordering: byte 0 describes IDs 0-7, byte 1 describes IDs 8-15, and so on.
+	// big.Int.Bytes returns a minimal big-endian representation, which shifts
+	// multi-byte masks to the wrong CPU/node IDs. Reverse the bytes so the D-Bus
+	// property matches systemd's expected mask layout.
+	for l, r := 0, len(ret)-1; l < r; l, r = l+1, r-1 {
+		ret[l], ret[r] = ret[r], ret[l]
 	}
 	return ret, nil
 }

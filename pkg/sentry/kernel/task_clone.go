@@ -157,7 +157,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	cu.Add(func() {
 		userns.DecRef(t)
 	})
-	if args.Flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC|linux.CLONE_NEWCGROUP) != 0 && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, userns) {
+	if args.Flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC|linux.CLONE_NEWCGROUP|linux.CLONE_NEWNS) != 0 && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, userns) {
 		return 0, nil, linuxerr.EPERM
 	}
 
@@ -309,6 +309,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 			t.tg.pidns.owner.mu.RUnlock()
 		}
 		tg = t.k.NewThreadGroup(pidns, sh, termSig, tg.limits.GetCopy())
+		// Hold a temporary liveGoroutines count across NewTask publication so
+		// a concurrent ThreadGroup.WaitExited cannot return before the later
+		// deferred nt.Start acquires the child's own count.
+		tg.liveGoroutines.Add(1)
+		defer tg.liveGoroutines.Done()
 		tg.oomScoreAdj = atomicbitops.FromInt32(t.tg.oomScoreAdj.Load())
 		tg.coredumpFilter = atomicbitops.FromUint32(t.tg.coredumpFilter.Load())
 		rseqAddr = t.rseqAddr
@@ -325,30 +330,31 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	}
 
 	cfg := &TaskConfig{
-		Kernel:           t.k,
-		ThreadGroup:      tg,
-		SignalMask:       t.SignalMask(),
-		TaskImage:        image,
-		FSContext:        fsContext,
-		FDTable:          fdTable,
-		Credentials:      childCreds,
-		NoNewPrivs:       t.GetNoNewPrivs(),
-		Niceness:         t.Niceness(),
-		NetworkNamespace: netns,
-		AllowedCPUMask:   t.CPUMask(),
-		UTSNamespace:     utsns,
-		IPCNamespace:     ipcns,
-		CgroupNamespace:  cgroupns,
-		MountNamespace:   mntns,
-		RSeqAddr:         rseqAddr,
-		RSeqSignature:    rseqSignature,
-		ContainerID:      t.ContainerID(),
-		UserCounters:     uc,
-		SessionKeyring:   sessionKeyring,
-		Personality:      t.personality.Load(),
-		Origin:           t.Origin,
-		cgroupFD:         args.Cgroup,
-		cloneIntoCgroup:  args.Flags&linux.CLONE_INTO_CGROUP != 0,
+		Kernel:            t.k,
+		ThreadGroup:       tg,
+		SignalMask:        t.SignalMask(),
+		TaskImage:         image,
+		FSContext:         fsContext,
+		FDTable:           fdTable,
+		Credentials:       childCreds,
+		NoNewPrivs:        t.GetNoNewPrivs(),
+		Niceness:          t.Niceness(),
+		NetworkNamespace:  netns,
+		AllowedCPUMask:    t.CPUMask(),
+		UTSNamespace:      utsns,
+		IPCNamespace:      ipcns,
+		CgroupNamespace:   cgroupns,
+		MountNamespace:    mntns,
+		RSeqAddr:          rseqAddr,
+		RSeqSignature:     rseqSignature,
+		ContainerID:       t.ContainerID(),
+		ContainerCPUOwner: t.containerCPUOwner,
+		UserCounters:      uc,
+		SessionKeyring:    sessionKeyring,
+		Personality:       t.personality.Load(),
+		Origin:            t.Origin,
+		cgroupFD:          args.Cgroup,
+		cloneIntoCgroup:   args.Flags&linux.CLONE_INTO_CGROUP != 0,
 	}
 	if args.Flags&(linux.CLONE_THREAD|linux.CLONE_PARENT) == 0 {
 		cfg.Parent = t
@@ -426,11 +432,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	// "If fork/clone and execve are allowed by @prog, any child processes will
 	// be constrained to the same filters and system call ABI as the parent." -
 	// Documentation/prctl/seccomp_filter.txt
-	if ts := t.seccomp.Load(); ts != nil {
-		nt.seccomp.Store(ts.copy())
-	} else {
-		nt.seccomp.Store(nil)
-	}
+	nt.seccomp.Store(t.seccomp.Load())
 	if args.Flags&linux.CLONE_VFORK != 0 {
 		nt.vforkParent.Store(t)
 	}

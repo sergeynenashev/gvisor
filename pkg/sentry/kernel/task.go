@@ -315,12 +315,11 @@ type Task struct {
 	// k is the Kernel that this task belongs to. The k pointer is immutable.
 	k *Kernel
 
-	// containerID has no equivalent in Linux; it's used by runsc to track all
-	// tasks that belong to a given containers since cgroups aren't implemented.
-	// It's inherited by the children, is immutable, and may be empty.
-	//
-	// NOTE: cgroups can be used to track this when implemented.
+	// containerID tracks logical ownership independently of cgroup membership.
+	// Children inherit it; restore can remap it to a new runtime CID.
 	containerID string
+	// containerCPUOwner identifies the incarnation and is immutable.
+	containerCPUOwner *ContainerCPUOwner
 
 	// mu protects some of the following fields.
 	mu taskMutex `state:"nosave"`
@@ -676,8 +675,10 @@ type Task struct {
 	// futexWaiter is exclusive to the task goroutine.
 	futexWaiter *futex.Waiter `state:"nosave"`
 
-	// robustList is a pointer to the head of the tasks's robust futex
+	// robustList is a pointer to the head of the task's robust futex
 	// list.
+	//
+	// +checklocks:mu
 	robustList hostarch.Addr
 
 	// startTime is the real time at which the task started. It is set when
@@ -771,9 +772,6 @@ var (
 // afterLoad is invoked by stateify.
 func (t *Task) afterLoad(gocontext.Context) {
 	t.updateInfoLocked()
-	if ts := t.seccomp.Load(); ts != nil {
-		ts.populateCache(t)
-	}
 	t.interruptChan = make(chan struct{}, 1)
 	t.setGostate(TaskGoroutineNonexistent)
 	if t.stop != nil {
@@ -873,8 +871,7 @@ func (t *Task) FSContext() *FSContext {
 	return t.fsContext.Load()
 }
 
-// FDTable returns t's FDTable. FDMTable does not take an additional reference
-// on the returned FDMap.
+// FDTable returns t's file descriptor table without taking a reference.
 //
 // Precondition: The caller must be running on the task goroutine, or t.mu must
 // be locked.
@@ -883,11 +880,22 @@ func (t *Task) FDTable() *FDTable {
 }
 
 // GetFile is a convenience wrapper for t.FDTable().Get.
-//
-// Precondition: same as FDTable.Get.
 func (t *Task) GetFile(fd int32) *vfs.FileDescription {
 	f, _ := t.fdTable.Get(fd)
 	return f
+}
+
+// GetFileAndFlags looks up fd in t's current table. It can be called from
+// another task's goroutine. The caller owns a reference to any returned file.
+//
+// +checklocksexclude:t.mu
+func (t *Task) GetFileAndFlags(fd int32) (*vfs.FileDescription, FDFlags) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.fdTable == nil {
+		return nil, FDFlags{}
+	}
+	return t.fdTable.Get(fd)
 }
 
 // NewFDs is a convenience wrapper for t.FDTable().NewFDs.

@@ -23,19 +23,23 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	fspb "gvisor.dev/gvisor/pkg/sentry/fscheckpoint/fscheckpoint_proto_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -899,8 +903,8 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 				t.Fatalf("Error saving filesystem checkpoint from container 1, ws: %v, err: %v", ws, err)
 			}
 
-			// The annotation resumes execution after saving. Destroy the whole
-			// sandbox instead of signaling sub-containers after the root exits.
+			// The annotation resumes execution after saving, so stop and reap the
+			// sandbox before restoring it.
 			if err := conts[0].Destroy(); err != nil {
 				t.Fatalf("Error destroying checkpointed sandbox: %v", err)
 			}
@@ -1150,12 +1154,115 @@ func TestFSCheckpointSharedVolume(t *testing.T) {
 	}
 }
 
+func TestCheckpointRestoreRuntimeV1CgroupIdentity(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV1
+	setupTestRootDir(t, conf)
+	imageDir := checkpointDir(t)
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Type: "cgroup", Destination: "/sys/fs/cgroup"})
+	}
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting containers: %v", err)
+	}
+	defer cleanup()
+
+	// Runtime setup creates the parent without a guest owner. Empty it so
+	// neither its creator nor a live member can authorize the restored exec.
+	const park = `
+group=/sys/fs/cgroup/cpuacct
+mkdir "$group/parked"
+set --
+while IFS= read -r pid; do
+	set -- "$@" "$pid"
+done < "$group/cgroup.procs"
+init_pid=
+for pid in "$@"; do
+	if [ "$pid" != "$$" ]; then
+		[ -z "$init_pid" ] || { printf 'unexpected member %s\n' "$pid" >&2; exit 1; }
+		init_pid=$pid
+	fi
+	printf '%s\n' "$pid" > "$group/parked/cgroup.procs"
+done
+[ -n "$init_pid" ] || { printf 'missing init\n' >&2; exit 1; }
+if IFS= read -r pid < "$group/cgroup.procs"; then
+	printf 'runtime group still contains %s\n' "$pid" >&2
+	exit 1
+fi
+printf '%s\n' "$init_pid"
+`
+	out, err := executeCombinedOutput(conf, containers[1], nil, "/bin/sh", "-eu", "-c", park)
+	if err != nil {
+		t.Fatalf("emptying runtime cgroup: %v, output: %s", err, out)
+	}
+	initPID := strings.TrimSpace(string(out))
+	if pid, err := strconv.Atoi(initPID); err != nil || pid <= 0 {
+		t.Fatalf("parked init PID = %q, want a positive PID", initPID)
+	}
+	if err := containers[0].Checkpoint(conf, imageDir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("checkpointing containers: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	restored, cleanupRestored, err := restoreContainers(conf, podSpecs, newIDs, imageDir)
+	if err != nil {
+		t.Fatalf("restoring containers: %v", err)
+	}
+	defer cleanupRestored()
+
+	// This must be the first exec in the restored target: an earlier exec
+	// could repopulate the parent and hide loss of the saved runtime ID.
+	const membership = `
+group=/sys/fs/cgroup/cpuacct
+set -- "$1"
+while IFS= read -r pid; do
+	set -- "$@" "$pid"
+done < "$group/parked/cgroup.procs"
+[ "$#" -eq 2 ] && [ "$1" = "$2" ] || { printf 'init did not stay parked: %s\n' "$*" >&2; exit 1; }
+set --
+while IFS= read -r pid; do
+	set -- "$@" "$pid"
+done < "$group/cgroup.procs"
+[ "$#" -eq 1 ] && [ "$1" = "$$" ] || { printf 'unexpected runtime members: %s\n' "$*" >&2; exit 1; }
+while IFS=: read -r hierarchy controllers path; do
+	case ",$controllers," in
+		*,cpuacct,*) printf '%s\n' "$path"; exit 0 ;;
+	esac
+done < /proc/self/cgroup
+printf 'missing cpuacct membership\n' >&2
+exit 1
+`
+	out, err = executeCombinedOutput(conf, restored[1], nil, "/bin/sh", "-eu", "-c", membership, "cgroup-identity", initPID)
+	if err != nil {
+		t.Fatalf("checking restored exec membership: %v, output: %s", err, out)
+	}
+	if got, want := strings.TrimSpace(string(out)), "/"+ids[1]; got != want {
+		t.Fatalf("restored exec joined cpuacct group %q, want original runtime group %q", got, want)
+	}
+}
+
 // TestMultiContainerSharedVolumeCheckpointRestore tests that checkpoint/restore works
 // with multi-containers sharing an overlay filestore volume.
 func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
+	for _, mode := range []string{"none", "v1", "v2"} {
+		t.Run(mode, func(t *testing.T) {
+			testMultiContainerSharedVolumeCheckpointRestore(t, mode)
+		})
+	}
+}
+
+func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode string) {
 	compression := statefile.CompressionLevelNone
 
 	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV1
+	if cgroupMode == "v2" {
+		conf.InSandboxCgroup = config.InSandboxCgroupV2
+	}
 	// Enable host-backed overlay.
 	tempDir, err := os.MkdirTemp(testutil.TmpDir(), "overlay-filestore")
 	if err != nil {
@@ -1230,6 +1337,11 @@ func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
 		testAppSleepArgv,
 		testAppSleepArgv,
 	)
+	if cgroupMode != "none" {
+		for _, spec := range testSpecs {
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"})
+		}
+	}
 
 	testSpecs[0].Annotations["dev.gvisor.spec.mount.shared-vol.share"] = "pod"
 	testSpecs[0].Annotations["dev.gvisor.spec.mount.shared-vol.type"] = "tmpfs"
@@ -1298,8 +1410,89 @@ func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
 		t.Fatalf("Error verifying shared volume from sub-container 2 before checkpoint, ws: %v, err: %v", ws, err)
 	}
 
-	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
+	// Establish a non-zero CPU history before saving it. Each exec exits
+	// before the Event snapshot, so its charge must survive reaping.
+	for i := 0; i < 16; i++ {
+		if ws, err := execute(conf, conts[1], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared/sub", "--seed=456"); err != nil || ws != 0 {
+			t.Fatalf("CPU warmup exec %d before checkpoint: status=%v, err=%v", i, ws, err)
+		}
+	}
+	readGuestCPU := func(cont *Container) uint64 {
+		t.Helper()
+		// Checkpoints preserve the guest directory even when runtime IDs change.
+		file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + ids[1], Name: "cpuacct.usage"}
+		if cgroupMode == "v2" {
+			file.Controller, file.Name = "cpu", "cpu.stat"
+		}
+		raw, err := cont.Sandbox.CgroupsReadControlFile(file)
+		if err != nil {
+			t.Fatalf("reading saved guest cgroup: %v", err)
+		}
+		value := strings.TrimSpace(raw)
+		scale := uint64(1)
+		if cgroupMode == "v2" {
+			value = ""
+			scale = 1000
+			for _, line := range strings.Split(raw, "\n") {
+				if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "usage_usec" {
+					value = fields[1]
+					break
+				}
+			}
+		}
+		usage, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			t.Fatalf("parsing saved guest cgroup %q: %v", raw, err)
+		}
+		return usage * scale
+	}
+	beforeCPU, err := conts[1].Event()
+	if err != nil {
+		t.Fatalf("Event before checkpoint: %v", err)
+	}
+	beforeGuest := beforeCPU.ContainerUsage[conts[1].ID]
+	beforeExposed := beforeCPU.Event.Data.CPU.Usage.Total
+	if beforeGuest == 0 || beforeExposed == 0 {
+		t.Fatalf("CPU before checkpoint is zero: guest=%d exposed=%d", beforeGuest, beforeExposed)
+	}
+
+	// Stress Event RPCs around a real checkpoint. Scheduling does not
+	// guarantee that an RPC overlaps kernel serialization.
+	ready := make(chan error, 1)
+	stopEvents := make(chan struct{})
+	type eventResults struct{ attempts, successes, errors int }
+	eventsDone := make(chan eventResults, 1)
+	go func() {
+		_, err := conts[1].Event()
+		ready <- err
+		var results eventResults
+		for {
+			select {
+			case <-stopEvents:
+				eventsDone <- results
+				return
+			default:
+			}
+			results.attempts++
+			if _, err := conts[1].Event(); err != nil {
+				// Checkpoint may briefly reject an Event RPC.
+				results.errors++
+			} else {
+				results.successes++
+			}
+		}
+	}()
+	if err := <-ready; err != nil {
+		close(stopEvents)
+		<-eventsDone
+		t.Fatalf("initial Event before checkpoint: %v", err)
+	}
+	checkpointErr := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression})
+	close(stopEvents)
+	results := <-eventsDone
+	t.Logf("Event RPCs around checkpoint: %d attempted, %d succeeded, %d rejected", results.attempts, results.successes, results.errors)
+	if checkpointErr != nil {
+		t.Fatalf("error checkpointing container: %v", checkpointErr)
 	}
 
 	newIds := make([]string, 0, len(ids))
@@ -1321,6 +1514,10 @@ func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
 		t.Fatalf("error restoring containers: %v", err)
 	}
 	defer newCleanup()
+	var restoredPhysicalCPU uint64
+	if cgroupMode != "none" {
+		restoredPhysicalCPU = readGuestCPU(newConts[1])
+	}
 
 	// Verify data is restored in all containers.
 	if ws, err := execute(conf, newConts[0], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared", "--seed=123"); err != nil || ws != 0 {
@@ -1345,6 +1542,46 @@ func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
 	}
 	if ws, err := execute(conf, newConts[2], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared/sub", "--seed=456"); err != nil || ws != 0 {
 		t.Fatalf("Error verifying shared volume sub-dir from sub-container 2 after restore, ws: %v, err: %v", ws, err)
+	}
+
+	// Without a sandbox host cgroup, the first restored Event must retain
+	// guest CPU accrued since Kernel.Start, including this warmup.
+	for i := 0; i < 16; i++ {
+		if ws, err := execute(conf, newConts[1], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared/sub", "--seed=456"); err != nil || ws != 0 {
+			t.Fatalf("CPU warmup exec %d after restore: status=%v, err=%v", i, ws, err)
+		}
+	}
+	var beforeEventGuest uint64
+	if cgroupMode != "none" {
+		beforeEventGuest = readGuestCPU(newConts[1])
+		if beforeEventGuest <= restoredPhysicalCPU {
+			t.Fatalf("restored execs did not advance the saved physical cgroup: %d -> %d", restoredPhysicalCPU, beforeEventGuest)
+		}
+	}
+	afterCPU, err := newConts[1].Event()
+	if err != nil {
+		t.Fatalf("Event after restore: %v", err)
+	}
+	afterGuest, ok := afterCPU.ContainerUsage[newConts[1].ID]
+	if !ok {
+		t.Fatalf("restored guest usage missing new ID %q: %v", newConts[1].ID, afterCPU.ContainerUsage)
+	}
+	if _, old := afterCPU.ContainerUsage[conts[1].ID]; old {
+		t.Fatalf("restored guest usage retained old ID %q: %v", conts[1].ID, afterCPU.ContainerUsage)
+	}
+	if cgroupMode != "none" {
+		afterEventGuest := readGuestCPU(newConts[1])
+		if afterEventGuest < beforeEventGuest {
+			t.Fatalf("restored physical cgroup CPU decreased: %d -> %d", beforeEventGuest, afterEventGuest)
+		}
+	}
+	afterExposed := afterCPU.Event.Data.CPU.Usage.Total
+	if afterGuest <= beforeGuest || afterExposed <= beforeExposed {
+		t.Fatalf("restore lost saved or new CPU: guest %d -> %d, exposed %d -> %d", beforeGuest, afterGuest, beforeExposed, afterExposed)
+	}
+	idleCPU, err := newConts[1].Event()
+	if err != nil || idleCPU.Event.Data.CPU.Usage.Total < afterExposed {
+		t.Fatalf("idle Event after restore lost CPU: event=%+v, err=%v", idleCPU, err)
 	}
 
 	for _, c := range newConts {
@@ -1686,6 +1923,105 @@ func TestMultiContainerCheckpointRestoreJoinCgroupNamespace(t *testing.T) {
 	}
 }
 
+// TestMultiContainerCheckpointRestoreStartSubcontainer checks that `runsc start`
+// on a sub-container of a restoring sandbox restores that sub-container.
+func TestMultiContainerCheckpointRestoreStartSubcontainer(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name+"/start", func(t *testing.T) {
+			testMultiContainerCheckpointRestoreStartSubcontainer(t, conf, false /* explicitRestore */)
+		})
+		t.Run(name+"/restore", func(t *testing.T) {
+			testMultiContainerCheckpointRestoreStartSubcontainer(t, conf, true /* explicitRestore */)
+		})
+	}
+}
+
+func testMultiContainerCheckpointRestoreStartSubcontainer(t *testing.T, conf *config.Config, explicitRestore bool) {
+	setupTestRootDir(t, conf)
+
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding file: %q, %v", dir, err)
+	}
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("error checkpointing: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	cgroupPath := "/" + newIDs[0]
+	subtreeControlErr := unix.Access("/sys/fs/cgroup/cgroup.subtree_control", unix.W_OK)
+	if subtreeControlErr == nil {
+		// Give the restored sandbox a CPU limit below its lifecycle CPU limit.
+		podSpecs[0].Linux = &specs.Linux{
+			CgroupsPath: cgroupPath,
+			Resources: &specs.LinuxResources{
+				CPU: &specs.LinuxCPU{Quota: new(int64(25000)), Period: new(uint64(100000))},
+			},
+		}
+	}
+	restored := make([]*Container, 0, len(podSpecs))
+	for i, spec := range podSpecs {
+		bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+		if err != nil {
+			t.Fatalf("error setting up bundle: %v", err)
+		}
+		defer cleanupBundle()
+		c, err := New(conf, Args{ID: newIDs[i], Spec: spec, BundleDir: bundle, CheckpointDirPath: dir})
+		if err != nil {
+			t.Fatalf("error creating container %q: %v", newIDs[i], err)
+		}
+		defer c.Destroy()
+		restored = append(restored, c)
+	}
+	if subtreeControlErr == nil {
+		// The subcontainer was created with a copy of the original limit.
+		res := &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: new(int64(50000)), Period: new(uint64(100000))}}
+		if err := restored[0].Update(conf, res); err != nil {
+			t.Fatalf("error updating the root container's CPU limit: %v", err)
+		}
+	}
+	if err := restored[0].Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring the root container: %v", err)
+	}
+	if explicitRestore {
+		err = restored[1].Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+	} else {
+		err = restored[1].Start(conf)
+	}
+	if err != nil {
+		t.Fatalf("error starting the sub-container in a restoring sandbox: %v", err)
+	}
+	if err := restored[0].WaitRestore(); err != nil {
+		t.Fatalf("error waiting for restore: %v", err)
+	}
+	if _, err := executeCombinedOutput(conf, restored[1], nil, "/bin/true"); err != nil {
+		t.Errorf("error executing in the restored sub-container: %v", err)
+	}
+	if subtreeControlErr != nil {
+		t.Logf("Skipping cpu.max check: cgroup.subtree_control is unavailable: %v", subtreeControlErr)
+		return
+	}
+	cpuMax, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", cgroupPath, "cpu.max"))
+	if err != nil {
+		t.Fatalf("error reading the sandbox CPU limit: %v", err)
+	}
+	if got, want := strings.TrimSpace(string(cpuMax)), "50000 100000"; got != want {
+		t.Errorf("sandbox cpu.max is %q after the last container was restored, want %q", got, want)
+	}
+}
+
 // restoreNoRootContainer restores imagePath into a new sandbox sbID with no root
 // container, then restores subSpecs in checkpoint order.
 func restoreNoRootContainer(t *testing.T, conf *config.Config, imagePath, sbID string, subSpecs []*specs.Spec) (*Container, []*Container) {
@@ -1735,13 +2071,8 @@ func checkpointNoRootContainer(t *testing.T, conf *config.Config, sb *Container,
 		t.Fatalf("error checkpointing sandbox: %v", err)
 	}
 	// The sandbox exits without waiting for `runsc delete`.
-	if err := testutil.Poll(func() error {
-		if sandboxRunning(t, sb) {
-			return fmt.Errorf("sandbox %q still running", sb.ID)
-		}
-		return nil
-	}, 10*time.Second); err != nil {
-		t.Fatalf("sandbox did not exit after checkpoint: %v", err)
+	if sandboxRunning(t, sb) {
+		t.Fatalf("sandbox %q still running after checkpoint", sb.ID)
 	}
 }
 
@@ -2368,4 +2699,117 @@ func onlyPID(t *testing.T, c *Container) int {
 		t.Fatalf("got %d processes in %q, want 1: %v", len(pl), c.ID, pl)
 	}
 	return int(pl[0].PID)
+}
+
+func TestCheckpointRestoreReapedInitCPU(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	setupTestRootDir(t, conf)
+	dir := checkpointDir(t)
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+	startNoRootContainerSub(t, conf, sbID, nil)
+	args := []string{"sh", "-c", "(while :; do :; done) & exit 0"}
+	orphaner := startNoRootContainerSubWithArgs(t, conf, sbID, nil, args...)
+	if ws, err := orphaner.Wait(); err != nil || ws.ExitStatus() != 0 {
+		t.Fatalf("waiting for orphaner init: status=%v err=%v", ws, err)
+	}
+	if err := testutil.Poll(func() error {
+		event, err := orphaner.Sandbox.Event(orphaner.ID)
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if event.ContainerUsage[orphaner.ID] < uint64(500*time.Millisecond) {
+			return fmt.Errorf("orphan has not accumulated CPU: %v", event.ContainerUsage)
+		}
+		return nil
+	}, pollTimeout); err != nil {
+		t.Fatal(err)
+	}
+	processes, err := orphaner.Sandbox.Processes(orphaner.ID)
+	if err != nil || len(processes) != 1 {
+		t.Fatalf("reaped init did not leave exactly one live child: processes=%v err=%v", processes, err)
+	}
+	orphanPID := processes[0].PID
+	checkpointNoRootContainer(t, conf, sb, dir, sandbox.CheckpointOpts{})
+	newID := testutil.RandomContainerID()
+	subSpecs := []*specs.Spec{
+		noRootContainerSubSpec(newID, sleepCmd...),
+		noRootContainerSubSpec(newID, args...),
+	}
+	_, restored := restoreNoRootContainer(t, conf, dir, newID, subSpecs)
+	if got := onlyPID(t, restored[1]); got != int(orphanPID) {
+		t.Fatalf("restored orphan PID=%d, want %d", got, orphanPID)
+	}
+	before, err := restored[1].Event()
+	if err != nil || before.ContainerUsage[restored[1].ID] < uint64(500*time.Millisecond) {
+		t.Fatalf("restored orphan lost its CPU history: event=%+v err=%v", before, err)
+	}
+	_ = waitForEventCPUGrowth(t, restored[1], before.ContainerUsage[restored[1].ID], before.Event.Data.CPU.Usage.Total)
+}
+
+// TestHostV2CheckpointEvent keeps host allocations across a new sandbox host
+// baseline and remaps logical usage before accepting later host samples.
+func TestHostV2CheckpointEvent(t *testing.T) {
+	if !cgroup.IsOnlyV2() {
+		t.Skip("requires a unified host cgroup v2 hierarchy")
+	}
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	conf.RootDir = rootDir
+	sleep := []string{"/bin/sleep", "1000"}
+	busy := []string{"/bin/sh", "-c", "while true; do :; done"}
+	podSpecs, ids := createSpecs(sleep, busy)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"})
+	}
+	setupEventHostCgroup(t, conf, podSpecs[0], ids[0], false /* pod */)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	checkEventHostCgroup(t, conts[0])
+	oldHostPath := conts[0].Sandbox.CgroupJSON.Cgroup.MakePath("cpuacct")
+	before := waitForEventCPUGrowth(t, conts[1], 0, 0)
+	beforeCPU := before.Event.Data.CPU.Usage.Total
+	beforeGuest := before.ContainerUsage[ids[1]]
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("host-backed checkpoint: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	setupEventHostCgroup(t, conf, podSpecs[0], newIDs[0], false /* pod */)
+	restored, cleanupRestored, err := restoreContainers(conf, podSpecs, newIDs, dir)
+	if err != nil {
+		t.Fatalf("host-backed restore: %v", err)
+	}
+	defer cleanupRestored()
+	checkEventHostCgroup(t, restored[0])
+	if got := restored[0].Sandbox.CgroupJSON.Cgroup.MakePath("cpuacct"); got == oldHostPath {
+		t.Fatalf("restore reused the old host source %s", got)
+	}
+	first, err := restored[1].Event()
+	if err != nil {
+		t.Fatalf("first restored Event: %v", err)
+	}
+	if got := first.Event.Data.CPU.Usage.Total; got != beforeCPU {
+		t.Fatalf("new host baseline changed saved allocation: %d -> %d", beforeCPU, got)
+	}
+	if guest, ok := first.ContainerUsage[newIDs[1]]; !ok || guest < beforeGuest {
+		t.Fatalf("restored logical usage lost new CID or saved CPU: %v, previous=%d", first.ContainerUsage, beforeGuest)
+	}
+	if _, ok := first.ContainerUsage[ids[1]]; ok {
+		t.Fatalf("restored Event retained old CID %s: %v", ids[1], first.ContainerUsage)
+	}
+	waitForEventCPUGrowth(t, restored[1], first.ContainerUsage[newIDs[1]], beforeCPU)
 }
