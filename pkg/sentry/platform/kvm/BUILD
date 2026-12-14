@@ -103,7 +103,6 @@ go_library(
         "//pkg/hosttid",
         "//pkg/log",
         "//pkg/metric",
-        "//pkg/pinring",
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
         "//pkg/seccomp",
@@ -145,6 +144,7 @@ go_test(
     ],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/cpuid",
         "//pkg/eventfd",
         "//pkg/hostarch",
@@ -153,12 +153,15 @@ go_test(
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
         "//pkg/safecopy",
+        "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/arch/fpu",
+        "//pkg/sentry/memmap",
         "//pkg/sentry/platform",
         "//pkg/sentry/platform/kvm/testutil",
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/time",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -190,6 +193,16 @@ go_test(
     tags = ["nogotsan"],
 )
 
+# setVCPUCounts is pure arithmetic and needs no KVM.
+go_test(
+    name = "vcpu_counts_test",
+    srcs = ["vcpu_counts_test.go"],
+    embed = [":kvm"],
+    nogo = False,
+    pure = True,
+    tags = ["nogotsan"],
+)
+
 go_test(
     name = "kvm_cgo_test",
     srcs = [
@@ -209,6 +222,7 @@ go_test(
     ],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/cpuid",
         "//pkg/eventfd",
         "//pkg/hostarch",
@@ -217,12 +231,15 @@ go_test(
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
         "//pkg/safecopy",
+        "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/arch/fpu",
+        "//pkg/sentry/memmap",
         "//pkg/sentry/platform",
         "//pkg/sentry/platform/kvm/testutil",
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/time",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

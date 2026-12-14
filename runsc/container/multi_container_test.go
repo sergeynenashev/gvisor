@@ -16,13 +16,16 @@ package container
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,6 +34,7 @@ import (
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -146,6 +150,9 @@ func TestMultiContainerNoRootContainer(t *testing.T) {
 	}
 	if !sandboxRunning(t, sb) {
 		t.Fatalf("sandbox is not running after start")
+	}
+	if pids, err := sb.HostPIDs(); err != nil || !slices.Equal(pids, []int{sb.SandboxPid()}) {
+		t.Errorf("HostPIDs() of the sandbox: got %v, %v, want %v", pids, err, []int{sb.SandboxPid()})
 	}
 
 	// startSub adds a subcontainer running sleepCmd to the sandbox.
@@ -942,8 +949,8 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	// starts.
 	stale := loadRoot()
 
-	if err := sub.endSandboxCreation(); err != nil {
-		t.Fatalf("endSandboxCreation() failed: %v", err)
+	if err := sub.finishSubcontainerStart(false /* kernelStarted */); err != nil {
+		t.Fatalf("finishSubcontainerStart() failed: %v", err)
 	}
 	if got, want := readCPUMax(), "50000 100000"; got != want {
 		t.Errorf("cpu.max after the first container starts = %q, want %q", got, want)
@@ -954,8 +961,8 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 
 	// Later containers leave the CPU limit alone.
 	writeCPUMax("unchanged")
-	if err := sub.endSandboxCreation(); err != nil {
-		t.Fatalf("endSandboxCreation() failed: %v", err)
+	if err := sub.finishSubcontainerStart(false /* kernelStarted */); err != nil {
+		t.Fatalf("finishSubcontainerStart() failed: %v", err)
 	}
 	if got, want := readCPUMax(), "unchanged"; got != want {
 		t.Errorf("cpu.max after a second container starts = %q, want %q", got, want)
@@ -1218,6 +1225,29 @@ func TestMultiContainerSanity(t *testing.T) {
 			if err := waitForProcessList(containers[1], expectedPL); err != nil {
 				t.Errorf("failed to wait for sleep to start: %v", err)
 			}
+
+			for _, c := range containers {
+				pids, err := c.HostPIDs()
+				if err != nil {
+					t.Errorf("error getting host PIDs of container %q: %v", c.ID, err)
+				}
+				if want := []int{containers[0].SandboxPid()}; !slices.Equal(pids, want) {
+					t.Errorf("host PIDs of container %q: got %v, want %v", c.ID, pids, want)
+				}
+			}
+			// Another process may have the PID.
+			sb := containers[0].Sandbox
+			identity := sb.PidIdentity
+			sb.PidIdentity = math.MaxUint64
+			if pids, err := containers[0].HostPIDs(); err == nil {
+				t.Errorf("HostPIDs() with another process identity: got %v, want an error", pids)
+			}
+			// No identity: the answer of the Sentry is enough.
+			sb.PidIdentity = 0
+			if pids, err := containers[0].HostPIDs(); err != nil || !slices.Equal(pids, []int{sb.Getpid()}) {
+				t.Errorf("HostPIDs() with no process identity: got %v, %v, want %v", pids, err, []int{sb.Getpid()})
+			}
+			sb.PidIdentity = identity
 		})
 	}
 }
@@ -1644,6 +1674,14 @@ func TestMultiContainerWait(t *testing.T) {
 	}
 	defer cleanup()
 
+	stale, err := Load(rootDir, FullID{ContainerID: ids[1]}, LoadOpts{SkipCheck: true, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("error loading container: %v", err)
+	}
+	if stale.Status != Running {
+		t.Fatalf("loaded container status: got %v, want %v", stale.Status, Running)
+	}
+
 	// Check that we can wait for the sub-container.
 	c := containers[1]
 	if ws, err := c.Wait(); err != nil {
@@ -1653,6 +1691,13 @@ func TestMultiContainerWait(t *testing.T) {
 	}
 	if _, err := c.Wait(); err != nil {
 		t.Errorf("wait for stopped container %s shouldn't fail: %v", c.Spec.Process.Args, err)
+	}
+	// The sandbox still runs, but not this container.
+	if pids, err := stale.HostPIDs(); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("container %q is not running", ids[1])) {
+		t.Errorf("HostPIDs() of a stopped container: got %v, %v, want an error that it is not running", pids, err)
+	}
+	if pids, err := containers[0].HostPIDs(); err != nil || !slices.Equal(pids, []int{containers[0].SandboxPid()}) {
+		t.Errorf("HostPIDs() of the root container: got %v, %v, want %v", pids, err, []int{containers[0].SandboxPid()})
 	}
 
 	// After Wait returns, ensure that the root container is running and
@@ -1743,6 +1788,67 @@ func TestExecWait(t *testing.T) {
 
 // TestMultiContainerMount tests that bind mounts can be used with multiple
 // containers.
+// TestMultiContainerMountNonDir verifies that the gofer mount configs of a
+// started subcontainer tell which bind mounts are not directories.
+func TestMultiContainerMountNonDir(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "container")
+	if err != nil {
+		t.Fatal("os.MkdirTemp failed:", err)
+	}
+	defer os.RemoveAll(dir)
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", file, err)
+	}
+
+	// The tmpfs mount has no gofer mount config.
+	sps, ids := createSpecs(sleepCmd, sleepCmd)
+	sps[1].Mounts = append(sps[1].Mounts,
+		specs.Mount{Type: "tmpfs", Destination: "/mnt/tmpfs"},
+		specs.Mount{Type: "bind", Source: dir, Destination: dir},
+		specs.Mount{Type: "bind", Source: file, Destination: file + ".dst"},
+	)
+
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+
+	conf := testutil.TestConfig(t)
+	conf.RootDir = rootDir
+
+	containers, cleanup, err := startContainers(conf, sps, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+
+	c, err := Load(rootDir, FullID{ContainerID: containers[1].ID}, LoadOpts{})
+	if err != nil {
+		t.Fatalf("error loading container: %v", err)
+	}
+	sawFile := false
+	confIdx := 1 // First config is for rootfs.
+	for _, m := range c.Spec.Mounts {
+		if !specutils.HasMountConfig(m) {
+			continue
+		}
+		if confIdx >= len(c.GoferMountConfs) {
+			t.Fatalf("mount %q has no gofer mount config: there are %d configs", m.Destination, len(c.GoferMountConfs))
+		}
+		want := m.Source == file
+		sawFile = sawFile || want
+		if got := c.GoferMountConfs[confIdx].NonDir; got != want {
+			t.Errorf("mount of %q: config %d has NonDir = %t, want %t", m.Source, confIdx, got, want)
+		}
+		confIdx++
+	}
+	if !sawFile {
+		t.Errorf("no mount of %q in %+v", file, c.Spec.Mounts)
+	}
+}
+
 func TestMultiContainerMount(t *testing.T) {
 	// 'src != dst' ensures that 'dst' doesn't exist in the host and must be
 	// properly mapped inside the container to work.
@@ -1782,6 +1888,268 @@ func TestMultiContainerMount(t *testing.T) {
 	}
 	if !ws.Exited() || ws.ExitStatus() != 0 {
 		t.Error("container failed, waitStatus:", ws)
+	}
+}
+
+// TestMultiContainerHostFSAccess verifies subcontainer admission against the
+// sandbox's host filesystem seccomp level.
+func TestMultiContainerHostFSAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		overlay           string
+		podSandbox        bool
+		rootBindDir       bool
+		rootBindFile      bool
+		subBindFile       bool
+		subBindDir        bool
+		suppressSubDir    bool
+		suppressSubRootfs bool
+		wantNeedErr       string
+		wantStartSubErr   string
+	}{
+		{
+			name: "same access readonly",
+		},
+		{
+			name:            "readonly root rejects file",
+			subBindFile:     true,
+			wantNeedErr:     "needs readwriteexistingfiles access",
+			wantStartSubErr: "only allow readonly",
+		},
+		{
+			name:            "readonly root rejects directory",
+			subBindDir:      true,
+			wantNeedErr:     "needs readwrite access",
+			wantStartSubErr: "only allow readonly",
+		},
+		{
+			name:            "all overlays root rejects unoverlaid subcontainer directory",
+			overlay:         "all:memory",
+			rootBindDir:     true,
+			subBindDir:      true,
+			wantNeedErr:     "needs readwrite access",
+			wantStartSubErr: "only allow readonly",
+		},
+		{
+			name:         "file root allows file",
+			rootBindFile: true,
+			subBindFile:  true,
+		},
+		{
+			name:            "file root rejects directory",
+			rootBindFile:    true,
+			subBindDir:      true,
+			wantNeedErr:     "needs readwrite access",
+			wantStartSubErr: "only allow readwriteexistingfiles",
+		},
+		{
+			name:       "pod sandbox keeps readwrite",
+			podSandbox: true,
+			subBindDir: true,
+		},
+		{
+			name:           "suppressed directfs directory allowed",
+			subBindDir:     true,
+			suppressSubDir: true,
+		},
+		{
+			name:              "suppressed directfs rootfs allowed",
+			suppressSubRootfs: true,
+		},
+		{
+			name:              "suppressed directfs rootfs and pod bind directory allowed",
+			subBindDir:        true,
+			suppressSubDir:    true,
+			suppressSubRootfs: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir, cleanupRoot, err := testutil.SetupRootDir()
+			if err != nil {
+				t.Fatalf("error creating root dir: %v", err)
+			}
+			defer cleanupRoot()
+
+			overlay := tc.overlay
+			if overlay == "" {
+				overlay = "root:memory"
+			}
+			conf := testutil.TestConfig(t)
+			conf.RootDir = rootDir
+			conf.DirectFS = true
+			if err := conf.Overlay2.Set(overlay); err != nil {
+				t.Fatalf("Overlay2.Set(%q) failed: %v", overlay, err)
+			}
+
+			tmpDir, err := os.MkdirTemp(testutil.TmpDir(), "host-fs-access")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp() failed: %v", err)
+			}
+			defer os.RemoveAll(tmpDir)
+			hostDir := filepath.Join(tmpDir, "dir")
+			if err := os.Mkdir(hostDir, 0755); err != nil {
+				t.Fatalf("os.Mkdir(%q) failed: %v", hostDir, err)
+			}
+			hostFile := filepath.Join(tmpDir, "file")
+			if err := os.WriteFile(hostFile, []byte("host\n"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hostFile, err)
+			}
+
+			sps, ids := createSpecs(sleepCmd, sleepCmd)
+			if !tc.podSandbox {
+				delete(sps[0].Annotations, specutils.ContainerdContainerTypeAnnotation)
+			}
+			for _, spec := range sps {
+				spec.Root.Readonly = false
+				spec.Mounts = slices.DeleteFunc(spec.Mounts, func(m specs.Mount) bool {
+					return m.Type == "bind"
+				})
+			}
+			if tc.rootBindDir {
+				sps[0].Mounts = append(sps[0].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostDir,
+					Destination: hostDir,
+				})
+			}
+			if tc.rootBindFile {
+				sps[0].Mounts = append(sps[0].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostFile,
+					Destination: hostFile,
+				})
+			}
+			if tc.subBindFile {
+				sps[1].Mounts = append(sps[1].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostFile,
+					Destination: hostFile,
+				})
+			}
+			if tc.subBindDir {
+				sps[1].Mounts = append(sps[1].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostDir,
+					Destination: hostDir,
+				})
+			}
+			if tc.suppressSubDir {
+				// Pod mount hints live on the root/sandbox spec; subcontainers
+				// inherit them from the sandbox without repeating them.
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.source"] = hostDir
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.type"] = "bind"
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.share"] = "shared"
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.directfs"] = "off"
+			}
+			if tc.suppressSubRootfs {
+				sps[1].Annotations[sentryapi.RootfsPrefix+"source"] = sps[1].Root.Path
+				sps[1].Annotations[sentryapi.RootfsPrefix+"type"] = "bind"
+				sps[1].Annotations[sentryapi.RootfsPrefix+"overlay"] = "memory"
+				sps[1].Annotations[sentryapi.RootfsPrefix+"directfs"] = "off"
+			}
+
+			// Start the root container first so a root startup failure cannot
+			// be confused with a subcontainer admission rejection.
+			containers, cleanupRootCont, err := startContainers(conf, sps[:1], ids[:1])
+			if err != nil {
+				t.Fatalf("error starting root container: %v", err)
+			}
+			defer cleanupRootCont()
+
+			// Exercise overlay mutations under the installed filter.
+			if out, err := executeCombinedOutput(conf, containers[0], nil, "/bin/sh", "-c",
+				"set -e; mkdir -p /overlay-test; echo ok > /overlay-test/f; chmod 0600 /overlay-test/f; rm -rf /overlay-test"); err != nil {
+				t.Fatalf("overlay mutations in root container failed: %v (output: %q)", err, out)
+			}
+			if tc.rootBindFile {
+				// Exercise directfs file operations under HostFSReadWriteExistingFiles.
+				if out, err := executeCombinedOutput(conf, containers[0], nil, "/bin/sh", "-c",
+					`set -e; [ "$(cat "$1")" = "host" ]; echo updated > "$1"; chmod 0600 "$1"; touch "$1"`, "--", hostFile); err != nil {
+					t.Fatalf("file mutations in root container failed: %v (output: %q)", err, out)
+				}
+				got, err := os.ReadFile(hostFile)
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) failed: %v", hostFile, err)
+				}
+				if string(got) != "updated\n" {
+					t.Errorf("hostFile content = %q, want %q", got, "updated\n")
+				}
+				info, err := os.Stat(hostFile)
+				if err != nil {
+					t.Fatalf("os.Stat(%q) failed: %v", hostFile, err)
+				}
+				if info.Mode().Perm() != 0600 {
+					t.Errorf("hostFile mode = %#o, want %#o", info.Mode().Perm(), 0600)
+				}
+			}
+
+			// For the all-overlay case, use a root-only overlay config for the
+			// subcontainer so its bind mount is un-overlaid while the root
+			// container's mounts were all overlaid.
+			subConf := *conf
+			if tc.overlay == "all:memory" {
+				if err := subConf.Overlay2.Set("root:memory"); err != nil {
+					t.Fatalf("Overlay2.Set(root:memory) failed: %v", err)
+				}
+			}
+			subBundle, cleanupSubBundle, err := testutil.SetupBundleDir(sps[1])
+			if err != nil {
+				t.Fatalf("error setting up subcontainer bundle: %v", err)
+			}
+			defer cleanupSubBundle()
+			sub, err := New(&subConf, Args{
+				ID:        ids[1],
+				Spec:      sps[1],
+				BundleDir: subBundle,
+			})
+			if err != nil {
+				t.Fatalf("error creating subcontainer: %v", err)
+			}
+			defer sub.Destroy()
+			err = sub.Start(&subConf)
+			if tc.wantStartSubErr == "" {
+				if err != nil {
+					t.Fatalf("error starting subcontainer: %v", err)
+				}
+				if tc.subBindFile {
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c",
+						`set -e; [ "$(cat "$1")" = "updated" ]; echo sub > "$1"`, "--", hostFile); err != nil {
+						t.Fatalf("file mutations in subcontainer failed: %v (output: %q)", err, out)
+					}
+					got, err := os.ReadFile(hostFile)
+					if err != nil {
+						t.Fatalf("os.ReadFile(%q) failed: %v", hostFile, err)
+					}
+					if string(got) != "sub\n" {
+						t.Errorf("hostFile content after subcontainer write = %q, want %q", got, "sub\n")
+					}
+				}
+				if tc.suppressSubRootfs && !tc.subBindDir {
+					// Read the overlaid rootfs via the child gofer's lisafs
+					// connection (getdents64) to verify rootfs directfs=off was
+					// propagated even when no submount suppresses directfs.
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c", "ls / >/dev/null"); err != nil {
+						t.Fatalf("listing suppressed rootfs in subcontainer failed: %v (output: %q)", err, out)
+					}
+				}
+				if tc.subBindDir && tc.suppressSubDir {
+					// Exercise directory mutation through the child gofer's
+					// lisafs connection to ensure pod-level directfs=off was
+					// propagated to the child gofer's seccomp filter.
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c",
+						`set -e; mkdir "$1/sub"; rmdir "$1/sub"`, "--", hostDir); err != nil {
+						t.Fatalf("dir mutations in subcontainer failed: %v (output: %q)", err, out)
+					}
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("the second container started, want an error containing %q", tc.wantStartSubErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantNeedErr) || !strings.Contains(err.Error(), tc.wantStartSubErr) {
+				t.Errorf("error starting subcontainer: got %v, want an error containing %q and %q", err, tc.wantNeedErr, tc.wantStartSubErr)
+			}
+		})
 	}
 }
 
@@ -3223,12 +3591,108 @@ func TestMultiContainerHomeEnvDir(t *testing.T) {
 	}
 }
 
+// setupEventHostCgroup places the sandbox process below a real host cgroup.
+func setupEventHostCgroup(t *testing.T, conf *config.Config, spec *specs.Spec, id string, pod bool) {
+	t.Helper()
+	if spec.Linux == nil {
+		spec.Linux = &specs.Linux{}
+	}
+	sandboxCgroup := "/event-" + id
+	hostCgroup, err := cgroup.NewFromPath(sandboxCgroup, false)
+	if err != nil {
+		t.Fatalf("creating sandbox host cgroup: %v", err)
+	}
+	// UID 0 in a user namespace does not grant host cgroup access.
+	checkHostAccess := func(operation string, err error) {
+		t.Helper()
+		if err == nil {
+			return
+		}
+		if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			t.Skipf("sandbox host cgroup is unavailable while %s: %v", operation, err)
+		}
+		t.Fatalf("%s: %v", operation, err)
+	}
+	checkHostAccess("installing sandbox host cgroup", hostCgroup.Install(nil))
+	t.Cleanup(func() {
+		if err := hostCgroup.Uninstall(); err != nil {
+			t.Errorf("removing sandbox host cgroup: %v", err)
+		}
+	})
+	// Device access needs privileges beyond creating a cgroup.
+	// Remove the probe before v1 configures its parent, and leave the
+	// sandbox cgroup to exercise its own device filter installation.
+	func() {
+		probe, err := cgroup.NewFromPath(path.Join(sandboxCgroup, "device-probe"), false)
+		if err != nil {
+			t.Fatalf("creating device probe cgroup: %v", err)
+		}
+		checkHostAccess("installing device probe cgroup", probe.Install(nil))
+		defer func() {
+			if err := probe.Uninstall(); err != nil {
+				t.Fatalf("removing device probe cgroup: %v", err)
+			}
+		}()
+		rules, err := sandboxDeviceRules(conf, spec)
+		if err != nil {
+			t.Fatalf("determining sandbox device rules: %v", err)
+		}
+		checkHostAccess("configuring host cgroup devices", probe.AllowDevices(rules))
+	}()
+	if pod {
+		spec.Annotations[cgroupParentAnnotation] = sandboxCgroup
+	} else {
+		delete(spec.Annotations, cgroupParentAnnotation)
+	}
+	spec.Linux.CgroupsPath = path.Join(sandboxCgroup, "sandbox")
+}
+
+func checkEventHostCgroup(t *testing.T, root *Container) {
+	t.Helper()
+	if root.Sandbox.CgroupJSON.Cgroup == nil {
+		t.Fatal("sandbox host CPU accounting is not configured")
+	}
+	cg := root.Sandbox.CgroupJSON.Cgroup
+	if got, want := cg.MakePath("cpuacct"), "/event-"+root.ID; !strings.Contains(got, want) {
+		t.Fatalf("sandbox process CPU cgroup %q does not contain expected sandbox path %q", got, want)
+	}
+	usage, err := cg.CPUUsage()
+	if err != nil || usage == 0 {
+		t.Fatalf("sandbox host CPU is unreadable or zero: usage=%d, err=%v", usage, err)
+	}
+	t.Logf("host-backed Event: sandbox cgroup=%s, CPU=%d", cg.MakePath("cpuacct"), usage)
+}
+
+func waitForEventCPUGrowth(t *testing.T, c *Container, previousGuest, previousCPU uint64) *sentryapi.EventOut {
+	t.Helper()
+	var out *sentryapi.EventOut
+	if err := testutil.Poll(func() error {
+		var err error
+		out, err = c.Event()
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		guest, cpu := out.ContainerUsage[c.ID], out.Event.Data.CPU.Usage.Total
+		if guest < previousGuest || cpu < previousCPU {
+			return &backoff.PermanentError{Err: fmt.Errorf("CPU decreased: guest %d -> %d, allocated %d -> %d", previousGuest, guest, previousCPU, cpu)}
+		}
+		if guest <= previousGuest || cpu <= previousCPU {
+			return fmt.Errorf("CPU has not advanced: guest %d -> %d, allocated %d -> %d", previousGuest, guest, previousCPU, cpu)
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatalf("waiting for Event CPU for %s: %v", c.ID, err)
+	}
+	return out
+}
+
 func TestMultiContainerEvent(t *testing.T) {
-	tests := []string{"enableCgroups", "enableCgroupsV2", "disableCgroups"}
+	tests := []string{"enableCgroups", "enableCgroupsV2", "enableCgroupsMixedMounts", "enableCgroupsV2MixedMounts", "disableCgroups", "enableCgroupsHost", "enableCgroupsV2Host", "enableCgroupsV2StandaloneHost"}
 	for _, name := range tests {
 		t.Run(name, func(t *testing.T) {
+			host := strings.HasSuffix(name, "Host")
 			conf := testutil.TestConfig(t)
-			if name == "enableCgroupsV2" {
+			if name == "enableCgroupsV2" || name == "enableCgroupsV2MixedMounts" || name == "enableCgroupsV2Host" || name == "enableCgroupsV2StandaloneHost" {
 				conf.InSandboxCgroup = config.InSandboxCgroupV2
 			}
 			rootDir, cleanup, err := testutil.SetupRootDir()
@@ -3248,14 +3712,21 @@ func TestMultiContainerEvent(t *testing.T) {
 			// /bin/true can legitimately report zero CPU usage.
 			quick := []string{"/bin/sh", "-c", "i=0; while [ \"$i\" -lt 50000 ]; do i=$((i+1)); done"}
 			podSpecs, ids := createSpecs(sleep, busy, quick)
-			if name == "enableCgroups" || name == "enableCgroupsV2" {
+			if host {
+				setupEventHostCgroup(t, conf, podSpecs[0], ids[0], name != "enableCgroupsV2StandaloneHost")
+			}
+			if name != "disableCgroups" {
 				mnt := specs.Mount{
 					Destination: "/sys/fs/cgroup",
 					Type:        "cgroup",
 					Options:     nil,
 				}
-				podSpecs[0].Mounts = append(podSpecs[0].Mounts, mnt)
-				podSpecs[1].Mounts = append(podSpecs[1].Mounts, mnt)
+				// Like the CRI pause container, containers may not mount
+				// cgroups.
+				if !strings.HasSuffix(name, "MixedMounts") {
+					podSpecs[0].Mounts = append(podSpecs[0].Mounts, mnt)
+					podSpecs[1].Mounts = append(podSpecs[1].Mounts, mnt)
+				}
 				podSpecs[2].Mounts = append(podSpecs[2].Mounts, mnt)
 			}
 			containers, cleanup, err := startContainers(conf, podSpecs, ids)
@@ -3263,6 +3734,9 @@ func TestMultiContainerEvent(t *testing.T) {
 				t.Fatalf("error starting containers: %v", err)
 			}
 			defer cleanup()
+			if host {
+				checkEventHostCgroup(t, containers[0])
+			}
 
 			t.Logf("Running container sleep %s", containers[0].ID)
 			t.Logf("Running container busy %s", containers[1].ID)
@@ -3313,17 +3787,90 @@ func TestMultiContainerEvent(t *testing.T) {
 					}
 				}
 
-				if name == "enableCgroupsV2" {
-					// In cgroup v2, cpu.stat accumulates CPU usage even after tasks exit.
-					if exited := ret.ContainerUsage[containers[2].ID]; exited == 0 {
-						t.Errorf("Exited container in cgroup v2 should report non-zero CPU usage, got: %d", exited)
-					}
-				} else {
-					// Without cgroup v2, sentry accounting only counts live thread groups.
-					if exited := ret.ContainerUsage[containers[2].ID]; exited != 0 {
-						t.Errorf("Exited container should report 0 CPU usage, got: %d", exited)
+				// CPU used before the process exited must remain charged to its container.
+				if exited := ret.ContainerUsage[containers[2].ID]; exited == 0 {
+					t.Errorf("Exited container should retain non-zero CPU usage, got: %d", exited)
+				}
+			}
+
+			// Completed execs must keep their CPU charge in this still-live
+			// container after each process has been reaped.
+			before, err := containers[0].Event()
+			if err != nil {
+				t.Fatalf("Event before repeated execs: %v", err)
+			}
+			lastGuest := before.ContainerUsage[containers[0].ID]
+			lastCPU := before.Event.Data.CPU.Usage.Total
+			initialCPU := lastCPU
+			readGuestCPUUsage := func() uint64 {
+				t.Helper()
+				file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[0].ID, Name: "cpuacct.usage"}
+				if conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+					file.Controller = "cpu"
+					file.Name = "cpu.stat"
+				}
+				raw, err := containers[0].Sandbox.CgroupsReadControlFile(file)
+				if err != nil {
+					t.Fatalf("reading guest %s: %v", file.Name, err)
+				}
+				value := strings.TrimSpace(raw)
+				scale := uint64(1)
+				if conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+					value = ""
+					scale = 1000 // cpu.stat reports microseconds; Event reports nanoseconds.
+					for _, line := range strings.Split(raw, "\n") {
+						if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "usage_usec" {
+							value = fields[1]
+							break
+						}
 					}
 				}
+				usage, err := strconv.ParseUint(value, 10, 64)
+				if err != nil {
+					t.Fatalf("parsing guest %s %q: %v", file.Name, raw, err)
+				}
+				return usage * scale
+			}
+			// Mixed-mount pause containers intentionally have no cgroup file.
+			hasGuestCPUFile := name == "enableCgroups" || name == "enableCgroupsV2" || host
+			var lastCgroupCPU uint64
+			if hasGuestCPUFile {
+				lastCgroupCPU = readGuestCPUUsage()
+			}
+			for round := 0; round < 2; round++ {
+				if ws, err := execute(conf, containers[0], quick[0], quick[1:]...); err != nil || ws != 0 {
+					t.Fatalf("CPU-burning exec %d: status=%v, err=%v", round, ws, err)
+				}
+				var ret *sentryapi.EventOut
+				if host {
+					ret = waitForEventCPUGrowth(t, containers[0], lastGuest, lastCPU)
+				} else {
+					ret, err = containers[0].Event()
+					if err != nil {
+						t.Fatalf("Event after CPU-burning exec %d: %v", round, err)
+					}
+				}
+				guest := ret.ContainerUsage[containers[0].ID]
+				cpu := ret.Event.Data.CPU.Usage.Total
+				if guest <= lastGuest || cpu < lastCPU {
+					t.Fatalf("exec %d lost CPU: guest %d -> %d, exposed %d -> %d", round, lastGuest, guest, lastCPU, cpu)
+				}
+				if hasGuestCPUFile {
+					usage := readGuestCPUUsage()
+					if usage <= lastCgroupCPU {
+						t.Fatalf("guest cgroup CPU after exec %d did not grow: %d -> %d", round, lastCgroupCPU, usage)
+					}
+					t.Logf("exec %d: physical cgroup CPU %d -> %d, Event guest=%d", round, lastCgroupCPU, usage, guest)
+					lastCgroupCPU = usage
+				}
+				lastGuest, lastCPU = guest, cpu
+			}
+			if lastCPU <= initialCPU {
+				t.Fatalf("completed execs did not increase exposed CPU: %d -> %d", initialCPU, lastCPU)
+			}
+			idle, err := containers[0].Event()
+			if err != nil || idle.Event.Data.CPU.Usage.Total < lastCPU {
+				t.Fatalf("idle Event lost completed exec CPU: event=%+v, err=%v", idle, err)
 			}
 
 			// Check that CPU reported by busy container is higher than sleep.
@@ -3355,9 +3902,36 @@ func TestMultiContainerEvent(t *testing.T) {
 			if err := containers[1].Destroy(); err != nil {
 				t.Fatalf("container.Destroy: %v", err)
 			}
+			if name == "enableCgroups" || (host && conf.InSandboxCgroup != config.InSandboxCgroupV2) {
+				file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[1].ID, Name: "cpuacct.usage"}
+				if _, err := containers[0].Sandbox.CgroupsReadControlFile(file); err != nil {
+					t.Fatalf("reading retained v1 cgroup after Destroy: %v", err)
+				}
+				postDestroy, err := containers[0].Event()
+				if err != nil {
+					t.Fatalf("Event after Destroy: %v", err)
+				}
+				if _, ok := postDestroy.ContainerUsage[containers[1].ID]; ok {
+					t.Fatalf("destroyed container %q reappeared in CPU accounting: %v", containers[1].ID, postDestroy.ContainerUsage)
+				}
+			}
 			for _, cont := range containers[1:] {
 				if _, err := cont.Event(); err == nil {
 					t.Errorf("Container.Event() should have failed, cid: %q, state: %v", cont.ID, cont.Status)
+				}
+			}
+
+			// Retired owners must disappear even if a physical cgroup remains.
+			ret, err := containers[0].Event()
+			if err != nil {
+				t.Fatalf("Container.Event(%q): %v", containers[0].ID, err)
+			}
+			if destroyed, ok := ret.ContainerUsage[containers[1].ID]; ok {
+				t.Errorf("Destroyed container should not report CPU usage, got: %d", destroyed)
+			}
+			if name != "disableCgroups" {
+				if exited := ret.ContainerUsage[containers[2].ID]; exited == 0 {
+					t.Errorf("Exited container should report non-zero CPU usage after another container is destroyed, got: %d", exited)
 				}
 			}
 		})
@@ -3911,6 +4485,12 @@ func TestMultiContainerMemoryLeakStress(t *testing.T) {
 		numFields := oldUsageV.NumField()
 		for i := 0; i < numFields; i++ {
 			name := oldUsageV.Type().Field(i).Name
+			if name == "Unknown" {
+				// In a full accounting, Unknown is usage that no scan for
+				// committed pages has seen yet, which depends on scan
+				// timing rather than on leaks.
+				continue
+			}
 			oldVal := oldUsageV.Field(i).Interface().(uint64)
 			newVal := newUsageV.Field(i).Interface().(uint64)
 			if newVal <= oldVal {
@@ -4138,7 +4718,6 @@ func TestMultiContainerExecSeccomp(t *testing.T) {
 
 	conf := testutil.TestConfig(t)
 	conf.RootDir = rootDir
-	conf.OCISeccomp = true
 
 	testSpecs, ids := createSpecs(sleepCmd, sleepCmd)
 
@@ -4277,4 +4856,486 @@ func TestMultiContainerJoinPIDNSOwnerWithoutProcess(t *testing.T) {
 	if err := waitForProcessList(containers[0], expectedPL); err != nil {
 		t.Errorf("sandbox did not survive: root container unusable: %v", err)
 	}
+}
+
+func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		name := "hostless"
+		if host {
+			name = "host-backed"
+		}
+		t.Run(name, func(t *testing.T) {
+			testMultiContainerEventCgroupV2Reuse(t, host)
+		})
+	}
+}
+
+func testMultiContainerEventCgroupV2Reuse(t *testing.T, host bool) {
+	t.Helper()
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	setupTestRootDir(t, conf)
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd, sleepCmd)
+	mnt := specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"}
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, mnt)
+	}
+	if host {
+		setupEventHostCgroup(t, conf, podSpecs[0], ids[0], true)
+	}
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting containers: %v", err)
+	}
+	defer cleanup()
+	old, peer := containers[1], containers[2]
+	if host {
+		checkEventHostCgroup(t, containers[0])
+	} else if old.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatal("test requires a hostless sandbox")
+	}
+	cpuFile := controlapi.CgroupControlFile{Controller: "cpu", Path: "/" + old.ID, Name: "cpu.stat"}
+	readCPU := func() uint64 {
+		t.Helper()
+		raw, err := containers[0].Sandbox.CgroupsReadControlFile(cpuFile)
+		if err != nil {
+			t.Fatalf("reading retained cgroup CPU: %v", err)
+		}
+		for _, line := range strings.Split(raw, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 2 && fields[0] == "usage_usec" {
+				value, err := strconv.ParseUint(fields[1], 10, 64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return value * 1000
+			}
+		}
+		t.Fatalf("cpu.stat has no usage_usec: %q", raw)
+		return 0
+	}
+	burn := func(c *Container) {
+		t.Helper()
+		before := readCPU()
+		for attempt := 0; attempt < 10; attempt++ {
+			if ws, err := execute(conf, c, "/bin/sh", "-c", "i=0; while [ \"$i\" -lt 50000 ]; do i=$((i+1)); done"); err != nil || ws != 0 {
+				t.Fatalf("CPU-burning exec: status=%v err=%v", ws, err)
+			}
+			if readCPU() > before {
+				return
+			}
+		}
+		t.Fatal("CPU-burning execs did not advance the cgroup clock")
+	}
+	settledEvent := func(c *Container) (*sentryapi.EventOut, error) {
+		if host {
+			control := containers[0]
+			before, err := control.Event()
+			if err != nil {
+				return nil, err
+			}
+			// Positive control-owner allocation proves that a valid host
+			// sample closed the shared window, including pre-stop task work.
+			previous := cpuFile.Path
+			cpuFile.Path = "/" + control.ID
+			burn(control)
+			cpuFile.Path = previous
+			waitForEventCPUGrowth(t, control, before.ContainerUsage[control.ID], before.Event.Data.CPU.Usage.Total)
+		}
+		return c.Event()
+	}
+	burn(old)
+	before, err := old.Event()
+	if err != nil || before.ContainerUsage[old.ID] == 0 {
+		t.Fatalf("old container did not accrue CPU: event=%+v err=%v", before, err)
+	}
+	peerPIDs := controlapi.CgroupControlFile{Controller: "cgroup", Path: "/" + peer.ID, Name: "cgroup.procs"}
+	pids, err := peer.Sandbox.CgroupsReadControlFile(peerPIDs)
+	if err != nil || len(strings.Fields(pids)) != 1 {
+		t.Fatalf("peer cgroup PIDs = %q, err=%v; want one sleeping process", pids, err)
+	}
+	retainedPIDs := controlapi.CgroupControlFile{Controller: "cgroup", Path: "/" + old.ID, Name: "cgroup.procs"}
+	peerPID := strings.TrimSpace(pids)
+	// Migration needs a guest task context; the supervisor RPC has none.
+	guestProcs := "/sys/fs/cgroup/" + old.ID + "/cgroup.procs"
+	if ws, err := execute(conf, containers[0], "/bin/sh", "-c", `printf '%s\n' "$1" > "$2"`, "migrate-peer", peerPID, guestProcs); err != nil || ws != 0 {
+		t.Fatalf("moving foreign process into old cgroup: status=%v err=%v", ws, err)
+	}
+	moved, err := containers[0].Sandbox.CgroupsReadControlFile(retainedPIDs)
+	if err != nil || !slices.Contains(strings.Fields(moved), peerPID) {
+		t.Fatalf("retained cgroup PIDs after migration = %q, err=%v; want peer %s", moved, err, peerPID)
+	}
+	left, err := containers[0].Sandbox.CgroupsReadControlFile(peerPIDs)
+	if err != nil || slices.Contains(strings.Fields(left), peerPID) {
+		t.Fatalf("peer's original cgroup PIDs after migration = %q, err=%v", left, err)
+	}
+	if err := old.Destroy(); err != nil {
+		t.Fatalf("destroying old container: %v", err)
+	}
+	retainedMembers, err := containers[0].Sandbox.CgroupsReadControlFile(retainedPIDs)
+	if err != nil || !slices.Contains(strings.Fields(retainedMembers), peerPID) {
+		t.Fatalf("retained cgroup PIDs after destroy = %q, err=%v; want peer %s", retainedMembers, err, peerPID)
+	}
+	if got := readCPU(); got == 0 {
+		t.Fatal("populated cgroup did not retain the old CPU")
+	}
+	replacements, cleanupReplacement, err := startContainers(conf, []*specs.Spec{podSpecs[1]}, []string{ids[1]})
+	if err != nil {
+		t.Fatalf("reusing container ID: %v", err)
+	}
+	defer cleanupReplacement()
+	replacement := replacements[0]
+	if err := replacement.SignalContainer(unix.SIGSTOP, false); err != nil {
+		t.Fatalf("stopping replacement: %v", err)
+	}
+	pid := initPID(t, replacement)
+	if err := testutil.Poll(func() error {
+		status, err := executeCombinedOutput(conf, containers[0], nil, "/bin/cat", fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if !strings.Contains(string(status), "State:\tT") {
+			return fmt.Errorf("replacement has not stopped: %s", status)
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	first, err := settledEvent(replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, guest := first.Event.Data.CPU.Usage.Total, first.ContainerUsage[replacement.ID]; !host && got != guest {
+		t.Fatalf("first Event (host=%t) total=%d guest=%d", host, got, guest)
+	}
+	retained := readCPU()
+	if guest := first.ContainerUsage[replacement.ID]; guest >= retained {
+		t.Fatalf("replacement inherited retained CPU: guest=%d cgroup=%d", guest, retained)
+	}
+	peerBeforeBurn, err := settledEvent(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	burn(peer)
+	if got := readCPU(); got <= retained {
+		t.Fatalf("foreign exec did not grow retained cgroup CPU: %d -> %d", retained, got)
+	}
+	// A positive owner result closes the shared allocation window before
+	// checking the stopped replacement for a foreign charge.
+	waitForEventCPUGrowth(t, peer, peerBeforeBurn.ContainerUsage[peer.ID], peerBeforeBurn.Event.Data.CPU.Usage.Total)
+	after, err := replacement.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ContainerUsage[replacement.ID] != first.ContainerUsage[replacement.ID] || after.Event.Data.CPU.Usage.Total != first.Event.Data.CPU.Usage.Total {
+		t.Fatalf("foreign CPU charged to stopped replacement: before=%+v after=%+v", first, after)
+	}
+
+	if err := replacement.SignalContainer(unix.SIGCONT, false); err != nil {
+		t.Fatalf("resuming replacement: %v", err)
+	}
+	burn(replacement)
+	waitForEventCPUGrowth(t, replacement, after.ContainerUsage[replacement.ID], after.Event.Data.CPU.Usage.Total)
+
+	// Reverse the migration: replacement CPU now lands in the idle peer's
+	// fresh directory, but must still be charged only to the replacement.
+	if err := peer.SignalContainer(unix.SIGSTOP, false); err != nil {
+		t.Fatalf("stopping peer: %v", err)
+	}
+	if err := testutil.Poll(func() error {
+		status, err := executeCombinedOutput(conf, containers[0], nil, "/bin/cat", fmt.Sprintf("/proc/%s/status", peerPID))
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if !strings.Contains(string(status), "State:\tT") {
+			return fmt.Errorf("peer has not stopped: %s", status)
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	peerProcs := "/sys/fs/cgroup/" + peer.ID + "/cgroup.procs"
+	if ws, err := execute(conf, containers[0], "/bin/sh", "-c", `printf '%s\n' "$1" > "$2"`, "migrate-replacement", strconv.Itoa(int(pid)), peerProcs); err != nil || ws != 0 {
+		t.Fatalf("moving replacement into peer cgroup: status=%v err=%v", ws, err)
+	}
+	peerMembers, err := containers[0].Sandbox.CgroupsReadControlFile(peerPIDs)
+	if err != nil || !slices.Contains(strings.Fields(peerMembers), strconv.Itoa(int(pid))) {
+		t.Fatalf("peer cgroup PIDs after reverse migration = %q, err=%v; want replacement %d", peerMembers, err, pid)
+	}
+	peerBefore, err := settledEvent(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerBefore, err := settledEvent(replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpuFile.Path = "/" + peer.ID
+	burn(replacement)
+	waitForEventCPUGrowth(t, replacement, ownerBefore.ContainerUsage[replacement.ID], ownerBefore.Event.Data.CPU.Usage.Total)
+	peerAfter, err := peer.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peerAfter.ContainerUsage[peer.ID] != peerBefore.ContainerUsage[peer.ID] || peerAfter.Event.Data.CPU.Usage.Total != peerBefore.Event.Data.CPU.Usage.Total {
+		t.Fatalf("replacement CPU charged to stopped peer: before=%+v after=%+v", peerBefore, peerAfter)
+	}
+}
+
+func TestMultiContainerEventCgroupV1RemovedChild(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV1
+	setupTestRootDir(t, conf)
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"})
+	}
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting containers: %v", err)
+	}
+	defer cleanup()
+	app := containers[1]
+	if app.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatal("test requires a hostless sandbox")
+	}
+	for _, c := range containers {
+		if err := waitForProcessList(c, []*controlapi.Process{newProcessBuilder().Cmd("sleep").Process()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readCPU := func(child bool) uint64 {
+		t.Helper()
+		name := "/" + app.ID
+		if child {
+			name += "/removed-exec"
+		}
+		raw, err := app.Sandbox.CgroupsReadControlFile(controlapi.CgroupControlFile{Controller: "cpuacct", Path: name, Name: "cpuacct.usage"})
+		if err != nil {
+			t.Fatalf("reading %s/cpuacct.usage: %v", name, err)
+		}
+		value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		if err != nil {
+			t.Fatalf("parsing %s/cpuacct.usage %q: %v", name, raw, err)
+		}
+		return value
+	}
+	before, err := app.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentBefore := readCPU(false)
+	if ws, err := execute(conf, app, "/bin/mkdir", "/sys/fs/cgroup/cpuacct/removed-exec"); err != nil || ws != 0 {
+		t.Fatalf("creating guest child cgroup: status=%v err=%v", ws, err)
+	}
+	var childCPU uint64
+	for attempt := 0; attempt < 10; attempt++ {
+		// Use a real guest write: the exec must run inside the child before
+		// its CPU is committed there and the empty directory is removed.
+		if ws, err := execute(conf, app, "/bin/sh", "-c", "set -eu; echo $$ > /sys/fs/cgroup/cpuacct/removed-exec/cgroup.procs; i=0; while [ \"$i\" -lt 200000 ]; do i=$((i+1)); done"); err != nil || ws != 0 {
+			t.Fatalf("CPU-burning exec in child: status=%v err=%v", ws, err)
+		}
+		childCPU = readCPU(true)
+		if childCPU >= uint64(100*time.Millisecond) {
+			break
+		}
+	}
+	if childCPU < uint64(100*time.Millisecond) {
+		t.Fatalf("child cgroup CPU=%d, want at least 100ms", childCPU)
+	}
+	parentWithChild := readCPU(false)
+	// Do not take an Event between the exec and rmdir. Its charge must be
+	// retained even when no observation ever saw the linked child.
+	if ws, err := execute(conf, app, "/bin/rmdir", "/sys/fs/cgroup/cpuacct/removed-exec"); err != nil || ws != 0 {
+		t.Fatalf("removing empty guest child cgroup: status=%v err=%v", ws, err)
+	}
+	parentWithoutChild := readCPU(false)
+	if parentWithoutChild >= parentWithChild || parentWithoutChild < parentBefore || parentWithoutChild-parentBefore >= childCPU {
+		t.Fatalf("fixture did not remove the unobserved child charge: parent=%d -> %d -> %d, child=%d", parentBefore, parentWithChild, parentWithoutChild, childCPU)
+	}
+	after, err := app.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestBefore, guestAfter := before.ContainerUsage[app.ID], after.ContainerUsage[app.ID]
+	cpuBefore, cpuAfter := before.Event.Data.CPU.Usage.Total, after.Event.Data.CPU.Usage.Total
+	if guestAfter < guestBefore || guestAfter-guestBefore < childCPU || cpuAfter < cpuBefore || cpuAfter-cpuBefore < childCPU {
+		t.Fatalf("removed child lost exec CPU %d: guest %d -> %d, total %d -> %d", childCPU, guestBefore, guestAfter, cpuBefore, cpuAfter)
+	}
+	idle, err := app.Event()
+	if err != nil || idle.ContainerUsage[app.ID] < guestAfter || idle.Event.Data.CPU.Usage.Total < cpuAfter {
+		t.Fatalf("idle Event lost completed child CPU: event=%+v err=%v", idle, err)
+	}
+	t.Logf("removed v1 child CPU=%d; parent %d -> %d; retained logical CPU %d -> %d", childCPU, parentWithChild, parentWithoutChild, guestBefore, guestAfter)
+}
+
+// eventObservedHostCgroup records the real host values supplied to Event.
+// A source-selection regression that bypasses this cgroup leaves no sample.
+type eventObservedHostCgroup struct {
+	cgroup.Cgroup
+	observations []uint64
+}
+
+func (c *eventObservedHostCgroup) CPUUsage() (uint64, error) {
+	value, err := c.Cgroup.CPUUsage()
+	if err == nil {
+		c.observations = append(c.observations, value)
+	}
+	return value, err
+}
+
+// TestEventExcludesHostSiblingCPU distinguishes the configured v2 leaf from
+// the PID-derived parent, which includes unrelated host processes.
+func TestEventExcludesHostSiblingCPU(t *testing.T) {
+	if !cgroup.IsOnlyV2() {
+		t.Skip("requires a host cgroup v2 hierarchy")
+	}
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	setupTestRootDir(t, conf)
+	busy := []string{"/bin/sh", "-c", "while :; do :; done"}
+	podSpecs, ids := createSpecs(sleepCmd, busy)
+	setupEventHostCgroup(t, conf, podSpecs[0], ids[0], true)
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting host scope fixture: %v", err)
+	}
+	defer cleanup()
+	root, app := containers[0], containers[1]
+	checkEventHostCgroup(t, root)
+	configured := root.Sandbox.CgroupJSON.Cgroup
+	parent, err := root.Sandbox.NewCGroup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := filepath.Clean(parent.MakePath("")), filepath.Dir(configured.MakePath("")); got != want {
+		t.Fatalf("PID-derived parent=%q, want %q", got, want)
+	}
+	if got, want := filepath.Base(configured.MakePath("")), "sandbox"; got != want {
+		t.Fatalf("configured leaf=%q, want %q", got, want)
+	}
+	foreign, err := cgroup.NewFromPath(path.Join("/event-"+ids[0], "foreign"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := foreign.Install(nil); err != nil {
+		t.Fatalf("installing sibling: %v", err)
+	}
+	defer func() {
+		if err := foreign.Uninstall(); err != nil {
+			t.Errorf("removing sibling: %v", err)
+		}
+	}()
+	if filepath.Dir(foreign.MakePath("")) != parent.MakePath("") {
+		t.Fatalf("foreign cgroup %q is not a sibling below %q", foreign.MakePath(""), parent.MakePath(""))
+	}
+
+	// Park the host child until its PID has joined the sibling. The test
+	// process and sandbox remain in their original cgroups.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	cmd := exec.Command("/bin/sh", "-c", "read -r start; while :; do :; done")
+	cmd.Stdin = r
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(foreign.MakePath(""), "cgroup.procs"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+		t.Fatalf("joining foreign host process: %v", err)
+	}
+	readCPU := func(cg cgroup.Cgroup) uint64 {
+		t.Helper()
+		value, err := cg.CPUUsage()
+		if err != nil {
+			t.Fatalf("reading host CPU at %s: %v", cg.MakePath(""), err)
+		}
+		return value
+	}
+	// Record the actual configured source read by runsc, including retries.
+	// Use only advancing Event samples, whose last host read closes an interval.
+	original := app.Sandbox.CgroupJSON.Cgroup
+	recorder := &eventObservedHostCgroup{Cgroup: original}
+	app.Sandbox.CgroupJSON.Cgroup = recorder
+	defer func() { app.Sandbox.CgroupJSON.Cgroup = original }()
+	type observation struct {
+		event *sentryapi.EventOut
+		host  uint64
+	}
+	advancingEvent := func(previous *sentryapi.EventOut) observation {
+		t.Helper()
+		var accepted observation
+		if err := testutil.Poll(func() error {
+			reads := len(recorder.observations)
+			out, err := app.Event()
+			if err != nil {
+				return &backoff.PermanentError{Err: err}
+			}
+			if len(recorder.observations) == reads {
+				return &backoff.PermanentError{Err: fmt.Errorf("Event bypassed configured host cgroup %s", original.MakePath(""))}
+			}
+			if out.CPUObservationStale {
+				return fmt.Errorf("host observation expired")
+			}
+			if previous != nil && (out.Event.Data.CPU.Usage.Total <= previous.Event.Data.CPU.Usage.Total || out.ContainerUsage[app.ID] <= previous.ContainerUsage[app.ID]) {
+				return fmt.Errorf("waiting for guest and allocated CPU to advance")
+			}
+			accepted = observation{event: out, host: recorder.observations[len(recorder.observations)-1]}
+			return nil
+		}, 5*time.Second); err != nil {
+			t.Fatalf("waiting for advancing Event: %v", err)
+		}
+		return accepted
+	}
+	first := advancingEvent(nil)
+	warm := advancingEvent(first.event)
+	parentStart := readCPU(parent)
+	ownStart := readCPU(configured)
+	before := advancingEvent(warm.event)
+	foreignStart := readCPU(foreign)
+	if _, err := io.WriteString(w, "start\n"); err != nil {
+		t.Fatal(err)
+	}
+	const foreignBudget = uint64(500 * time.Millisecond)
+	if err := testutil.Poll(func() error {
+		if used := readCPU(foreign) - foreignStart; used < foreignBudget {
+			return fmt.Errorf("foreign host CPU=%d, want >=%d", used, foreignBudget)
+		}
+		return nil
+	}, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("foreign busy loop exited without SIGKILL")
+	}
+	waited = true
+	after := advancingEvent(before.event)
+	ownEnd := readCPU(configured)
+	parentEnd := readCPU(parent)
+	foreignDelta := readCPU(foreign) - foreignStart
+	ownDelta, parentDelta := ownEnd-ownStart, parentEnd-parentStart
+	if parentDelta+uint64(time.Millisecond) < ownDelta+foreignDelta {
+		t.Fatalf("host counters did not distinguish scopes: parent=%d configured=%d foreign=%d", parentDelta, ownDelta, foreignDelta)
+	}
+	if after.host <= before.host {
+		t.Fatalf("configured observation did not advance: %d -> %d", before.host, after.host)
+	}
+	exactHostDelta := after.host - before.host
+	reported := after.event.Event.Data.CPU.Usage.Total - before.event.Event.Data.CPU.Usage.Total
+	if reported > exactHostDelta {
+		t.Fatalf("Event inherited sibling CPU: event=%d configured observation=%d parent=%d foreign=%d", reported, exactHostDelta, parentDelta, foreignDelta)
+	}
+	t.Logf("host-v2 sibling scope: configured=%s parent=%s observedCPU=%d foreignCPU=%d EventDelta=%d", configured.MakePath(""), parent.MakePath(""), exactHostDelta, foreignDelta, reported)
 }
